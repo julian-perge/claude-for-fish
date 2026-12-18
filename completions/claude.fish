@@ -1,8 +1,8 @@
-# claude 2.1.347
+# claude 2.1.352
 complete -c claude -l add-dir -r -f -a '(__fish_complete_directories)' -d 'More directories Claude can access'
 complete -c claude -l agent -x -d 'Agent for the current session. Overrides the \'agent\' setting.'
 complete -c claude -l agents -x -d 'JSON object defining custom agents, or with --print the path to a file that...'
-complete -c claude -l allow-account-switch -d 'When resuming, let your claude.ai account continue a session that was started...'
+complete -c claude -l allow-account-switch -d 'When resuming, let your current sign-in continue a session that was started...'
 complete -c claude -l allow-dangerously-skip-permissions -d 'Enable bypassing all permission checks as an option, without it being enabled...'
 complete -c claude -l allowedTools -l allowed-tools -x -d 'Comma or space-separated list of tool names to allow (e.g. "Bash(git *) Edit")'
 complete -c claude -l append-system-prompt -x -d 'Add text to the end of the default system prompt'
