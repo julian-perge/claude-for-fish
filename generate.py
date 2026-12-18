@@ -13,9 +13,16 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
-MAX_DEPTH = 3
+# The help may drop this share of the entries between two updates. More looks like a broken page.
+MAX_REMOVED = 0.05
+SHOWN_REMOVED = 10
 SKIPPED_COMMANDS = {"help"}
-COMMAND_NAME = re.compile(r"^[a-z][a-z0-9_-]*$")
+COMMAND_NAME = re.compile(r"[a-z][a-z0-9_-]*")
+COMMAND_ROW = re.compile(r"[\w-]+(?:\|[\w-]+)*(?: (?:<[^>]+>|\[[^\]]+\]))*")
+OPTION_ROW = re.compile(r"--?[A-Za-z]")
+FLAG = re.compile(r"-[A-Za-z0-9]|--[A-Za-z0-9][A-Za-z0-9-]*")
+HEADING = re.compile(r"(\S.*):\s*")
+KNOWN_HEADINGS = {"Arguments", "Options", "Commands"}
 CHOICES = re.compile(r"\(choices:\s*(.*?)\)")
 QUOTED = re.compile(r'"([^"]*)"')
 TRAILING_PARENTHETICAL = re.compile(r"\(([^()]*)\)$")
@@ -97,12 +104,12 @@ def help_text(path: list[str], timeout: float) -> str:
 
 
 def sections(text: str) -> dict[str, list[str]]:
+    """Split a page at its headings. The lines above the first heading are under "Usage"."""
     found: dict[str, list[str]] = {}
     current = "Usage"
     for line in text.splitlines():
-        header = re.match(r"^(Usage|Arguments|Options|Commands):\s*$", line)
-        if header:
-            current = header.group(1)
+        if heading := HEADING.fullmatch(line):
+            current = heading.group(1)
             found.setdefault(current, [])
         else:
             found.setdefault(current, []).append(line)
@@ -124,9 +131,8 @@ def entries(lines: list[str]) -> list[tuple[str, str]]:
     return out
 
 
-def parse_option(left: str, right: str) -> Option | None:
-    if not left.startswith("-"):
-        return None
+def parse_option(left: str, right: str) -> Option:
+    row = left
     arg = None
     optional = False
     match = re.search(r"\s(<[^>]+>|\[[^\]]+\])\s*$", left)
@@ -135,11 +141,21 @@ def parse_option(left: str, right: str) -> Option | None:
         arg = match.group(1).strip("<>[]").rstrip(".")
         left = left[: match.start()]
     flags = [flag.strip() for flag in left.split(",")]
+    if not all(FLAG.fullmatch(flag) for flag in flags):
+        raise GenerateError(f"cannot read the option `{row}`")
     long = [flag[2:] for flag in flags if flag.startswith("--")]
-    short = [flag[1:] for flag in flags if re.fullmatch(r"-[A-Za-z]", flag)]
-    if not long and not short:
-        return None
+    short = [flag[1:] for flag in flags if not flag.startswith("--")]
     return Option(short, long, arg, right, optional)
+
+
+def check_headings(found: dict[str, list[str]]) -> None:
+    """Refuse options or commands under a heading that the parser does not read."""
+    for heading in found.keys() - KNOWN_HEADINGS - {"Usage"}:
+        for left, right in entries(found[heading]):
+            if OPTION_ROW.match(left) or (
+                right and COMMAND_ROW.fullmatch(left) and COMMAND_NAME.match(left)
+            ):
+                raise GenerateError(f"cannot read `{left}` under the unknown heading `{heading}:`")
 
 
 def check_page(command: Command, text: str, found: dict[str, list[str]]) -> None:
@@ -150,30 +166,39 @@ def check_page(command: Command, text: str, found: dict[str, list[str]]) -> None
     name = " ".join(["claude", *command.path])
     usage = text.splitlines()[0]
     root = not command.path
-    if not command.options and (root or "[options]" in usage or set(found) != {"Usage"}):
+    if not command.options and (root or "[options]" in usage or KNOWN_HEADINGS & found.keys()):
         raise GenerateError(f"no options found in `{name} --help`")
     if not command.children and (root or "[command]" in usage or "Commands" in found):
         raise GenerateError(f"no commands found in `{name} --help`")
+
+
+def parse_commands(lines: list[str]) -> list[tuple[str, str, list[str]]]:
+    found = []
+    for left, right in entries(lines):
+        names = left.split()[0].split("|")
+        if not all(COMMAND_NAME.fullmatch(name) for name in names):
+            raise GenerateError(f"cannot read the command `{left}`")
+        if names[0] not in SKIPPED_COMMANDS:
+            found.append((names[0], right, names))
+    return found
 
 
 def build(
     path: list[str], description: str, names: list[str], chain: list[list[str]], timeout: float
 ) -> Command:
     command = Command(path, description, names=names, chain=chain)
-    if len(path) > MAX_DEPTH:
-        return command
     text = help_text(path, timeout)
     parsed = sections(text)
-    for left, right in entries(parsed.get("Options", [])):
-        option = parse_option(left, right)
-        if option:
-            command.options.append(option)
-    children = []
-    for left, right in entries(parsed.get("Commands", [])):
-        names = left.split()[0].split("|")
-        if names[0] in SKIPPED_COMMANDS or not COMMAND_NAME.match(names[0]):
-            continue
-        children.append((names[0], right, names))
+    try:
+        check_headings(parsed)
+        command.options = [
+            parse_option(left, right)
+            for left, right in entries(parsed.get("Options", []))
+            if left.startswith("-")
+        ]
+        children = parse_commands(parsed.get("Commands", []))
+    except GenerateError as error:
+        raise GenerateError(f"`{' '.join(['claude', *path])} --help`: {error}") from None
     with ThreadPoolExecutor(max_workers=8) as pool:
         futures = [
             pool.submit(build, [*path, name], desc, names, [*chain, names], timeout)
@@ -256,13 +281,31 @@ def installed_version(timeout: float) -> str:
     return tokens[0]
 
 
-def update(file: Path, timeout: float) -> None:
+def check_removed(old: str, new: str) -> None:
+    """Refuse to drop many entries at once. A help page that ends early looks like that."""
+    before = read_entries(old)
+    gone = unmatched(before, read_entries(new))
+    if len(gone) <= MAX_REMOVED * len(before):
+        return
+    shown = ", ".join(f"`{entry.command_line}`" for entry in gone[:SHOWN_REMOVED])
+    more = f" and {len(gone) - SHOWN_REMOVED} more" if len(gone) > SHOWN_REMOVED else ""
+    raise GenerateError(
+        f"{len(gone)} of {len(before)} commands and flags are gone from the help: {shown}{more}."
+        " If Claude Code really removed them, use --allow-removal"
+    )
+
+
+def update(file: Path, timeout: float, allow_removal: bool) -> None:
     """Rewrite the file only when a completion changed, not for a new version alone."""
     version = installed_version(timeout)
     body = "\n".join(render(build([], "", [], [], timeout))) + "\n"
-    if file.exists() and file.read_text(encoding="utf-8").partition("\n")[2] == body:
-        print(f"{file} already has the completions of Claude Code {version}")
-        return
+    if file.exists():
+        old = file.read_text(encoding="utf-8")
+        if old.partition("\n")[2] == body:
+            print(f"{file} already has the completions of Claude Code {version}")
+            return
+        if not allow_removal:
+            check_removed(old, body)
     file.parent.mkdir(parents=True, exist_ok=True)
     partial = file.with_name(file.name + ".partial")
     partial.write_text(f"# claude {version}\n{body}", encoding="utf-8")
@@ -293,21 +336,26 @@ class Entry:
         return self.names[0].startswith("-")
 
     @property
+    def lead(self) -> str:
+        return next((name for name in self.names if name.startswith("--")), self.names[0])
+
+    @property
+    def command_line(self) -> str:
+        return " ".join(["claude", *self.path, self.lead])
+
+    @property
     def label(self) -> str:
-        lead = next((name for name in self.names if name.startswith("--")), self.names[0])
-        others = code([name for name in self.names if name != lead])
-        return code([" ".join(["claude", *self.path, lead])]) + (
-            f" (or {others})" if others else ""
-        )
+        others = code([name for name in self.names if name != self.lead])
+        return code([self.command_line]) + (f" (or {others})" if others else "")
 
 
 def code(words: list[str]) -> str:
     return ", ".join(f"`{word}`" for word in words)
 
 
-def read_entries(file: Path) -> list[Entry]:
+def read_entries(text: str) -> list[Entry]:
     found: list[Entry] = []
-    for line in file.read_text(encoding="utf-8").splitlines():
+    for line in text.splitlines():
         if not line.startswith("complete -c claude "):
             continue
         flags: list[str] = []
@@ -377,14 +425,14 @@ def unmatched(entries: list[Entry], others: list[Entry]) -> list[Entry]:
 
 def notes(new_file: Path, old_file: Path | None) -> str:
     version = stamped_version(new_file)
-    new = read_entries(new_file)
+    new = read_entries(new_file.read_text(encoding="utf-8"))
     if old_file is None:
         flags = sum(entry.is_flag for entry in new)
         return (
             f"First release. It completes the {len(new) - flags} commands and {flags} flags"
             f" of Claude Code {version}.\n"
         )
-    old = read_entries(old_file)
+    old = read_entries(old_file.read_text(encoding="utf-8"))
     removed = unmatched(old, new)
     gone = {(*entry.path, name) for entry in removed if not entry.is_flag for name in entry.names}
     before = {(entry.path, name): entry for entry in old for name in entry.names}
@@ -418,6 +466,11 @@ def main() -> int:
     sub = commands.add_parser("update", help="rewrite FILE if the completions changed")
     sub.add_argument("file", type=Path, metavar="FILE")
     sub.add_argument("--timeout", type=float, default=60, help="seconds for each claude call")
+    sub.add_argument(
+        "--allow-removal",
+        action="store_true",
+        help="accept that many commands and flags are gone from the help",
+    )
     sub = commands.add_parser("version", help="print the Claude Code version in line 1 of FILE")
     sub.add_argument("file", type=Path, metavar="FILE")
     sub = commands.add_parser("notes", help="print release notes for NEW in Markdown")
@@ -429,7 +482,7 @@ def main() -> int:
     try:
         match args.command:
             case "update":
-                update(args.file, args.timeout)
+                update(args.file, args.timeout, args.allow_removal)
             case "version":
                 print(stamped_version(args.file))
             case "notes":

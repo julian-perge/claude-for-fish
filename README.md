@@ -41,13 +41,15 @@ Run `fisher update` to get newer completions. If you have your own `~/.config/fi
 
 Line 1 of `completions/claude.fish` is the Claude Code version that last changed the completions. A newer Claude Code with the same commands and flags makes no pull request and no release.
 
-The update stops with an error, and changes nothing, when a help page is missing or does not parse. The [update-claude-completions](.agents/skills/update-claude-completions/SKILL.md) skill describes the repair.
+A fix of the generator for a Claude Code version that already has a release reaches users through `fisher update`, and shows up in the notes of the next release.
+
+The update stops with an error, and changes nothing, when a help page is missing or does not parse, or when more than 5% of the commands and flags are gone. If Claude Code really removed them, run `gh workflow run update.yml -f allow_removal=true`. The [update-claude-completions](.agents/skills/update-claude-completions/SKILL.md) skill describes the repair.
 
 GitHub turns off the daily jobs of a public repo after 60 days without activity. To turn one on again, run `gh workflow enable update.yml`.
 
 ## Run the tests
 
-You need [uv]. The tests use a fake `claude`, so they do not need Claude Code.
+You need [uv] and [jq]. The tests use a fake `claude` and a fake `gh`, so they do not need Claude Code or GitHub.
 
 ```fish
 uv run pytest
@@ -74,4 +76,5 @@ If a key leaked, delete it in the app settings first. The client ID does not cha
 
 [fish]: https://fishshell.com
 [fisher]: https://github.com/jorgebucaran/fisher
+[jq]: https://jqlang.org
 [uv]: https://docs.astral.sh/uv/

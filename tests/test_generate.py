@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -187,6 +188,19 @@ def broken(name: str, page: str) -> dict[str, str]:
     return {"FAKE_CLAUDE_PAGES": json.dumps({name: page})}
 
 
+def fixture(name: str) -> str:
+    return (FIXTURES / f"{name}.txt").read_text(encoding="utf-8")
+
+
+def cut_before(name: str, row: str) -> str:
+    """Return a fixture page that ends early, before the line that starts with the row."""
+    page = fixture(name)
+    return page[: page.index(f"\n  {row}")]
+
+
+MCP_ADD = "Usage: claude mcp add [options]\n\n{heading}\n{rows}\n\nOptions:\n  -h, --help  Help"
+
+
 @pytest.mark.parametrize(
     ("settings", "message"),
     [
@@ -194,7 +208,23 @@ def broken(name: str, page: str) -> dict[str, str]:
         (broken("mcp add", ""), "claude mcp add --help"),
         (broken("mcp", "Usage: claude [options] [command]\n\nOptions:\n  -h, --help"), "mcp"),
         (broken("mcp add", "Usage: claude mcp add-json [options]\n\nOptions:\n  -h"), "mcp add"),
-        (broken("mcp add", "Usage: claude mcp add [options]\n\nFlags:\n  --env"), "no options"),
+        (broken("mcp add", "Usage: claude mcp add [options]\n\nFlags:\n  --env"), "`Flags:`"),
+        (
+            broken("mcp add", MCP_ADD.format(heading="Server Options:", rows="  -s, --scope <s>")),
+            "`claude mcp add --help`: cannot read `-s, --scope <s>`",
+        ),
+        (
+            broken("mcp", fixture("mcp").replace("\n  list ", "\n\nMore commands:\n  list ")),
+            "`claude mcp --help`: cannot read `list`",
+        ),
+        (
+            broken("mcp", fixture("mcp").replace("\n  list ", "\n  List ")),
+            "`claude mcp --help`: cannot read the command `List`",
+        ),
+        (
+            broken("mcp add", fixture("mcp_add").replace("--scope <scope>", "--scope=<scope>")),
+            "`claude mcp add --help`: cannot read the option `-s, --scope=<scope>`",
+        ),
         (broken("mcp add", "Usage: claude mcp add\n\nOptions:\n\tenv"), "no options"),
         (broken("mcp", "Usage: claude mcp [command]\n\nOptions:\n  -h, --help"), "no commands"),
         (broken("root", "Usage: claude\n\nCommands:\n  doctor  Check"), "no options"),
@@ -216,6 +246,59 @@ def test_failure_leaves_the_file_alone(
     assert message in done.stderr
     assert target.read_text(encoding="utf-8") == "# claude 2.1.346\nold completions\n"
     assert list(tmp_path.iterdir()) == [target]
+
+
+@pytest.mark.parametrize(
+    ("page", "missing"),
+    [
+        (cut_before("root", "mcp  "), "`claude mcp`"),
+        (re.sub(r"\n  mcp  .*", "", fixture("root")), "`claude mcp add --scope`"),
+    ],
+)
+def test_update_refuses_to_drop_many_entries(
+    generated: str, fake_env: dict[str, str], tmp_path: Path, page: str, missing: str
+) -> None:
+    target = tmp_path / "claude.fish"
+    target.write_text(generated, encoding="utf-8")
+    env = {**fake_env, **broken("root", page)}
+    done = run("update", target, env=env)
+    assert done.returncode != 0
+    assert missing in done.stderr
+    assert "more" in done.stderr
+    assert "--allow-removal" in done.stderr
+    assert len(done.stderr) < 1000
+    assert target.read_text(encoding="utf-8") == generated
+    done = run("update", target, "--allow-removal", env=env)
+    assert done.returncode == 0, done.stderr
+    assert not lines_with(target.read_text(encoding="utf-8"), "-a mcp ")
+
+
+def test_update_drops_a_single_flag(
+    generated: str, fake_env: dict[str, str], tmp_path: Path
+) -> None:
+    target = tmp_path / "claude.fish"
+    target.write_text(generated, encoding="utf-8")
+    page = cut_before("mcp_add", "--web")
+    text = generate(target, {**fake_env, **broken("mcp add", page)})
+    assert lines_with(generated, "-l web ")
+    assert not lines_with(text, "-l web ")
+
+
+def test_examples_are_not_an_unknown_command_list(generated: str) -> None:
+    assert "\nExamples:\n" in fixture("mcp_add")
+    assert lines_with(generated, "-l transport ")
+
+
+def test_walk_reads_every_level(fake_env: dict[str, str], tmp_path: Path) -> None:
+    path = ["plugin", "marketplace", "add", "git", "deeper"]
+    pages = {
+        " ".join(path[:depth]): f"Usage: claude {' '.join(path[:depth])} [options] [command]\n\n"
+        f"Options:\n  -h, --help  Help\n\nCommands:\n  {path[depth]}  Go on"
+        for depth in range(2, len(path))
+    }
+    pages[" ".join(path)] = f"Usage: claude {' '.join(path)}\n\nOptions:\n  --branch  Branch"
+    env = {**fake_env, "FAKE_CLAUDE_PAGES": json.dumps(pages)}
+    assert lines_with(generate(tmp_path / "claude.fish", env), "-l branch ")
 
 
 def test_new_version_alone_writes_nothing(
