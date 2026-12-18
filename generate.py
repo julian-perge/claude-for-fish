@@ -9,8 +9,9 @@ import os
 import re
 import subprocess
 import sys
+import textwrap
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 # The help may drop this share of the entries between two updates. More looks like a broken page.
@@ -25,17 +26,20 @@ HEADING = re.compile(r"(\S.*):\s*")
 KNOWN_HEADINGS = {"Arguments", "Options", "Commands"}
 CHOICES = re.compile(r"\(choices:\s*(.*?)\)")
 QUOTED = re.compile(r'"([^"]*)"')
-TRAILING_PARENTHETICAL = re.compile(r"\(([^()]*)\)$")
-VALUE_NAME = re.compile(r"[a-z][a-z0-9-]*")
+# Values in prose, such as "(local, user, or project)" or "scope: user (default), project".
+VALUE = r"[a-z][a-z0-9-]*(?: \(default\))?"
+VALUE_LIST = re.compile(rf"(?:\(|: )({VALUE}(?:(?:, or |, | \| ){VALUE})+)(?=[.;)]| \(|$)")
+VALUE_SEPARATOR = re.compile(r"(?: \(default\))?(?:, or |, | \| |$)")
+USAGE_FLAG = re.compile(r"(?<![\w-])--?[A-Za-z][\w-]*(?: <[^>]+>[^\s\]]*)?")
 VERSION = re.compile(r"\d+\.\d+\.\d+")
 STAMP = re.compile(r"# claude (\d+\.\d+\.\d+)")
 FISH_TOKEN = re.compile(r"'((?:[^'\\]|\\.)*)'|(\S+)")
 MARKDOWN_SPECIAL = re.compile(r"\S*[<>@#\[\]\\]\S*")
 DEFAULT = re.compile(r"\((?:default|choices):.*?\)")
-DIRECTORY_ARGS = {"directory", "directories", "dir", "path"}
-FILE_ARGS = {"file", "files", "configs", "file-or-json", "specs"}
-FILE_FLAGS = {"--settings", "--mcp-config", "--debug-file"}
-DIRECTORY_FLAGS = {"--add-dir", "--plugin-dir", "--cwd", "--eval-dir"}
+DIRECTORY_ARGS = {"directory", "directories", "dir"}
+DIRECTORY_FLAGS = {"--cwd"}
+FILE_ARGS = {"path", "file", "files", "configs", "file-or-json", "json-or-file", "specs"}
+FILE_FLAGS = {"--mcp-config", "--marketplace"}
 
 
 class GenerateError(Exception):
@@ -49,18 +53,19 @@ class Option:
     arg: str | None
     description: str
     optional: bool = False
+    many: bool = False
+
+    @property
+    def flags(self) -> list[str]:
+        return [f"-{name}" for name in self.short] + [f"--{name}" for name in self.long]
 
     @property
     def values(self) -> list[str]:
         match = CHOICES.search(self.description)
         if match:
             return QUOTED.findall(match.group(1).split(", default")[0])
-        match = TRAILING_PARENTHETICAL.search(self.description.rstrip(".,;:!? "))
-        if match and self.arg:
-            values = [item.strip() for item in match.group(1).split(",")]
-            if len(values) >= 2 and all(VALUE_NAME.fullmatch(value) for value in values):
-                return values
-        return []
+        match = VALUE_LIST.search(self.description)
+        return [value for value in VALUE_SEPARATOR.split(match.group(1)) if value] if match else []
 
 
 @dataclass
@@ -70,7 +75,10 @@ class Command:
     options: list[Option] = field(default_factory=list)
     children: list[Command] = field(default_factory=list)
     names: list[str] = field(default_factory=list)
-    chain: list[list[str]] = field(default_factory=list)
+
+    @property
+    def line(self) -> str:
+        return " ".join(["claude", *self.path])
 
 
 def run_claude(argv: list[str], timeout: float) -> str:
@@ -134,10 +142,11 @@ def entries(lines: list[str]) -> list[tuple[str, str]]:
 def parse_option(left: str, right: str) -> Option:
     row = left
     arg = None
-    optional = False
-    match = re.search(r"\s(<[^>]+>|\[[^\]]+\])\s*$", left)
+    optional = many = False
+    match = re.search(r"\s([<\[].*[>\]])$", left)
     if match:
         optional = match.group(1).startswith("[")
+        many = "..." in match.group(1)
         arg = match.group(1).strip("<>[]").rstrip(".")
         left = left[: match.start()]
     flags = [flag.strip() for flag in left.split(",")]
@@ -145,7 +154,24 @@ def parse_option(left: str, right: str) -> Option:
         raise GenerateError(f"cannot read the option `{row}`")
     long = [flag[2:] for flag in flags if flag.startswith("--")]
     short = [flag[1:] for flag in flags if not flag.startswith("--")]
-    return Option(short, long, arg, right, optional)
+    return Option(short, long, arg, right, optional, many)
+
+
+def parse_options(found: dict[str, list[str]]) -> list[Option]:
+    """Read the Options list, or a short page such as that of `claude rm`, which has no headings.
+
+    A short page has its flags in the usage line, and may describe them in the rows below it.
+    """
+    if "Options" in found:
+        rows = entries(found["Options"])
+    else:
+        usage, *text = found["Usage"]
+        rows = [(left, right) for left, right in entries(text) if OPTION_ROW.match(left)]
+        described = {word.rstrip(",") for left, _ in rows for word in left.split()}
+        rows += [
+            (flag, "") for flag in USAGE_FLAG.findall(usage) if flag.split()[0] not in described
+        ]
+    return [parse_option(left, right) for left, right in rows if left.startswith("-")]
 
 
 def check_headings(found: dict[str, list[str]]) -> None:
@@ -163,7 +189,7 @@ def check_page(command: Command, text: str, found: dict[str, list[str]]) -> None
 
     Some commands, such as `claude stop`, have a short page with no options and no headers.
     """
-    name = " ".join(["claude", *command.path])
+    name = command.line
     usage = text.splitlines()[0]
     root = not command.path
     if not command.options and (root or "[options]" in usage or KNOWN_HEADINGS & found.keys()):
@@ -183,25 +209,19 @@ def parse_commands(lines: list[str]) -> list[tuple[str, str, list[str]]]:
     return found
 
 
-def build(
-    path: list[str], description: str, names: list[str], chain: list[list[str]], timeout: float
-) -> Command:
-    command = Command(path, description, names=names, chain=chain)
+def build(path: list[str], description: str, names: list[str], timeout: float) -> Command:
+    command = Command(path, description, names=names)
     text = help_text(path, timeout)
     parsed = sections(text)
     try:
         check_headings(parsed)
-        command.options = [
-            parse_option(left, right)
-            for left, right in entries(parsed.get("Options", []))
-            if left.startswith("-")
-        ]
+        command.options = parse_options(parsed)
         children = parse_commands(parsed.get("Commands", []))
     except GenerateError as error:
-        raise GenerateError(f"`{' '.join(['claude', *path])} --help`: {error}") from None
+        raise GenerateError(f"`{command.line} --help`: {error}") from None
     with ThreadPoolExecutor(max_workers=8) as pool:
         futures = [
-            pool.submit(build, [*path, name], desc, names, [*chain, names], timeout)
+            pool.submit(build, [*path, name], desc, names, timeout)
             for name, desc, names in children
         ]
         command.children = [future.result() for future in futures]
@@ -222,22 +242,95 @@ def quote(text: str) -> str:
     return "'" + text.replace("\\", "\\\\").replace("'", "\\'") + "'"
 
 
-def seen(chain: list[list[str]]) -> list[str]:
-    return [f"__fish_seen_subcommand_from {' '.join(names)}" for names in chain]
+HELPER = """\
+# Check that the words before the cursor name the claude command in $argv, such as `mcp add`.
+# With --no-argument, check also that the next word can be a subcommand of it.
+function __claude_for_fish_at
+    set -l command claude
+    set -l next command
+    for word in (commandline -opc)[2..]
+        switch $word
+            case --
+                set next argument
+                break
+            case '-*'
+                set next command
+                switch "$command $word"
+                    # These flags take one value.
+                    case {one}
+                        set next value
+                    # These flags take all words up to the next flag.
+                    case {many}
+                        set next values
+                end
+            case '*'
+                if test $next = value
+                    set next command
+                else if test $next = command
+                    switch "$command $word"
+                        case {commands}
+                            set command "$command $word"
+{aliases}
+                        case '*'
+                            set next argument
+                            break
+                    end
+                end
+        end
+    end
+    if test "$argv[1]" = --no-argument
+        test $next = command; or return 1
+        set -e argv[1]
+    end
+    test "$command" = (string join ' ' claude $argv)
+end
+"""
+AT = "__claude_for_fish_at"
 
 
-def condition(command: Command) -> str:
-    if not command.chain:
-        return "__fish_use_subcommand"
-    parts = seen(command.chain)
-    names = [name for child in command.children for name in child.names]
-    if names:
-        parts.append(f"not __fish_seen_subcommand_from {' '.join(names)}")
-    return "; and ".join(parts)
+def case_words(groups: list[tuple[str, list[str]]], indent: int) -> str:
+    """Write fish words such as 'claude mcp '{add,get}, with one or more lines for each prefix."""
+    words = []
+    for prefix, names in groups:
+        lines = textwrap.wrap(" ".join(names), 80 - len(prefix), break_on_hyphens=False)
+        for line in lines:
+            first, *others = line.split()
+            words.append(
+                f"'{prefix} '{{{','.join([first, *others])}}}" if others else f"'{prefix} {first}'"
+            )
+    return (" \\\n" + " " * indent).join(words) or "''"
+
+
+def value_flags(command: Command, many: bool) -> list[str]:
+    options = [option for option in command.options if option.arg and option.many is many]
+    return [flag for option in options for flag in option.flags]
+
+
+def helper(root: Command) -> str:
+    parents = [root]
+    for command in parents:
+        parents += [child for child in command.children if child.children]
+    # A value matters only before a subcommand, so the flags of the other commands are not here.
+    one = [(command.line, value_flags(command, False)) for command in parents]
+    many = [(command.line, value_flags(command, True)) for command in parents]
+    names = [(command.line, [child.names[0] for child in command.children]) for command in parents]
+    aliases = [
+        f"{' ' * 24}case {case_words([(command.line, child.names[1:])], 29)}\n"
+        f"{' ' * 28}set command '{child.line}'"
+        for command in parents
+        for child in command.children
+        if child.names[1:]
+    ]
+    return HELPER.format(
+        one=case_words(one, 25),
+        many=case_words(many, 25),
+        commands=case_words(names, 29),
+        aliases="\n".join(aliases),
+    )
 
 
 def option_lines(command: Command) -> list[str]:
-    guard = f" -n {quote('; and '.join(seen(command.chain)))}" if command.chain else ""
+    guard = f" -n {quote(' '.join([AT, *command.path]))}" if command.path else ""
     lines = []
     for option in command.options:
         if option.long in (["help"], ["version"]):
@@ -245,7 +338,7 @@ def option_lines(command: Command) -> list[str]:
         parts = ["complete -c claude" + guard]
         parts += [f"-s {name}" for name in option.short]
         parts += [f"-l {name}" for name in option.long]
-        flags = {f"--{name}" for name in option.long}
+        flags = set(option.flags)
         if option.arg and not option.optional:
             if option.values:
                 parts.append(f"-x -a {quote(' '.join(option.values))}")
@@ -263,14 +356,14 @@ def option_lines(command: Command) -> list[str]:
 
 def render(command: Command) -> list[str]:
     lines = option_lines(command)
+    guard = quote(" ".join([AT, "--no-argument", *command.path]))
     for child in command.children:
-        guard = condition(command)
-        for name in child.names:
-            line = f"complete -c claude -f -n {quote(guard)} -a {name}"
-            if child.description:
-                line += f" -d {quote(clean(child.description))}"
-            lines.append(line)
-        lines += render(child)
+        # One line holds all names of a command, so `notes` can tell an alias from another command.
+        names = quote(" ".join(child.names)) if child.names[1:] else child.names[0]
+        line = f"complete -c claude -f -n {guard} -a {names}"
+        if child.description:
+            line += f" -d {quote(clean(child.description))}"
+        lines += [line, *render(child)]
     return lines
 
 
@@ -283,8 +376,9 @@ def installed_version(timeout: float) -> str:
 
 def check_removed(old: str, new: str) -> None:
     """Refuse to drop many entries at once. A help page that ends early looks like that."""
-    before = read_entries(old)
-    gone = unmatched(before, read_entries(new))
+    after = read_entries(new)
+    before = align(read_entries(old), after)
+    gone = unmatched(before, after)
     if len(gone) <= MAX_REMOVED * len(before):
         return
     shown = ", ".join(f"`{entry.command_line}`" for entry in gone[:SHOWN_REMOVED])
@@ -298,7 +392,8 @@ def check_removed(old: str, new: str) -> None:
 def update(file: Path, timeout: float, allow_removal: bool) -> None:
     """Rewrite the file only when a completion changed, not for a new version alone."""
     version = installed_version(timeout)
-    body = "\n".join(render(build([], "", [], [], timeout))) + "\n"
+    root = build([], "", [], timeout)
+    body = "\n".join([helper(root), *render(root)]) + "\n"
     if file.exists():
         old = file.read_text(encoding="utf-8")
         if old.partition("\n")[2] == body:
@@ -353,6 +448,18 @@ def code(words: list[str]) -> str:
     return ", ".join(f"`{word}`" for word in words)
 
 
+def guarded_path(guard: str) -> tuple[str, ...]:
+    helper_name, *path = guard.split() or [""]
+    if helper_name == AT:
+        return tuple(word for word in path if word != "--no-argument")
+    # The files up to v2.1.352 have the guards of fish, and each names the aliases of a command.
+    return tuple(
+        part.split()[1]
+        for part in guard.split("; and ")
+        if part.startswith("__fish_seen_subcommand_from ")
+    )
+
+
 def read_entries(text: str) -> list[Entry]:
     found: list[Entry] = []
     for line in text.splitlines():
@@ -372,26 +479,23 @@ def read_entries(text: str) -> list[Entry]:
             elif token in fields:
                 fields[token] = next(tokens)
         guard, argument, description = fields["-n"], fields["-a"], fields["-d"]
-        path = tuple(
-            part.split()[1]
-            for part in guard.split("; and ")
-            if part.startswith("__fish_seen_subcommand_from ")
-        )
+        path = guarded_path(guard)
         if flags:
             values = [] if argument.startswith("(") else argument.split()
             found.append(Entry(path, flags, description, values, guard))
             continue
         last = found[-1] if found else None
-        # The generator writes the aliases of a command as lines that differ only in the name.
+        # The old files have the aliases of a command in lines that differ only in the name.
         if (
             last
+            and not guard.startswith(AT)
             and description
             and not last.is_flag
             and (last.guard, last.description) == (guard, description)
         ):
             last.names.append(argument)
         else:
-            found.append(Entry(path, [argument], description, [], guard))
+            found.append(Entry(path, argument.split(), description, [], guard))
     return found
 
 
@@ -416,6 +520,31 @@ def describe_change(old: Entry, new: Entry) -> str:
     return f"- {new.label}: {'; '.join(parts)}" if parts else ""
 
 
+def align(old: list[Entry], new: list[Entry]) -> list[Entry]:
+    """Use the command names of the new entries in the old paths.
+
+    If a command and its alias changed places, its flags and subcommands then still match.
+    """
+    main_names = {
+        (entry.path, name): entry.names[0]
+        for entry in new
+        if not entry.is_flag
+        for name in entry.names
+    }
+    paths: dict[tuple[str, ...], tuple[str, ...]] = {}
+    aligned = []
+    for entry in old:
+        path = paths.get(entry.path, entry.path)
+        aligned.append(replace(entry, path=path))
+        if not entry.is_flag:
+            first = entry.names[0]
+            main = next(
+                (main_names[path, n] for n in entry.names if (path, n) in main_names), first
+            )
+            paths[*entry.path, first] = (*path, main)
+    return aligned
+
+
 def unmatched(entries: list[Entry], others: list[Entry]) -> list[Entry]:
     known = {(other.path, name) for other in others for name in other.names}
     return [
@@ -432,7 +561,7 @@ def notes(new_file: Path, old_file: Path | None) -> str:
             f"First release. It completes the {len(new) - flags} commands and {flags} flags"
             f" of Claude Code {version}.\n"
         )
-    old = read_entries(old_file.read_text(encoding="utf-8"))
+    old = align(read_entries(old_file.read_text(encoding="utf-8")), new)
     removed = unmatched(old, new)
     gone = {(*entry.path, name) for entry in removed if not entry.is_flag for name in entry.names}
     before = {(entry.path, name): entry for entry in old for name in entry.names}

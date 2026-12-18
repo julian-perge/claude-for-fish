@@ -4,6 +4,7 @@ import re
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -87,14 +88,13 @@ def lines_with(text: str, *needles: str) -> list[str]:
 
 
 def test_top_level_subcommands(generated: str) -> None:
-    for name in ("mcp", "plugin", "plugins", "auth", "doctor", "update", "upgrade"):
-        assert lines_with(generated, "__fish_use_subcommand", f"-a {name} ")
+    for names in ("mcp", "'plugin plugins'", "auth", "doctor", "'update upgrade'"):
+        assert lines_with(generated, "'__claude_for_fish_at --no-argument'", f"-a {names} ")
 
 
 def test_nested_subcommands_are_guarded_by_parent(generated: str) -> None:
     (line,) = lines_with(generated, "-a add-json")
-    assert "__fish_seen_subcommand_from mcp" in line
-    assert "not __fish_seen_subcommand_from" in line
+    assert "'__claude_for_fish_at --no-argument mcp'" in line
 
 
 def test_prose_in_commands_block_is_not_a_subcommand(generated: str) -> None:
@@ -110,6 +110,7 @@ def test_prose_in_commands_block_is_not_a_subcommand(generated: str) -> None:
         ("input-format", "text stream-json"),
         ("permission-prompts", "host none"),
         ("setting-sources", "user project local"),
+        ("transport", "stdio sse http"),
     ],
 )
 def test_value_lists(generated: str, flag: str, values: str) -> None:
@@ -123,6 +124,8 @@ def test_value_lists(generated: str, flag: str, values: str) -> None:
         ("add-dir", "__fish_complete_directories"),
         ("settings", "-r -F"),
         ("mcp-config", "-r -F"),
+        ("debug-file", "-r -F"),
+        ("plugin-dir", "-r -F"),
     ],
 )
 def test_path_flags(generated: str, flag: str, completion: str) -> None:
@@ -133,7 +136,7 @@ def test_path_flags(generated: str, flag: str, completion: str) -> None:
 @pytest.mark.parametrize(
     ("needle", "expected"),
     [
-        ("-a marketplace", "__fish_seen_subcommand_from plugin plugins"),
+        ("-a marketplace", "'__claude_for_fish_at --no-argument plugin'"),
         ("-l print ", "-s p"),
         ("-l allowedTools ", "-l allowed-tools"),
     ],
@@ -141,6 +144,53 @@ def test_path_flags(generated: str, flag: str, completion: str) -> None:
 def test_aliases_share_one_entry(generated: str, needle: str, expected: str) -> None:
     (line,) = lines_with(generated, needle)
     assert expected in line
+
+
+@pytest.mark.parametrize(
+    ("row", "values"),
+    [
+        ('--x <x>  Scope (local, user, or project) (default: "local")', "local user project"),
+        ("--x <x>  Type (stdio, sse, http). Defaults to stdio.", "stdio sse http"),
+        ("--x <x>  Scope: user (default), project, or local", "user project local"),
+        ("--x <x>  Scope: user, project, or local. Omit for all", "user project local"),
+        ("--x <x>  Mocks (record | off; default: record). record: no", "record off"),
+        ("--x <x>  Tools (Bash, Write, mcp__*)", None),
+        ("--x <x>  Window (auto, or at least 100k tokens)", None),
+        ("--x <x>  Models (comma-separated, in order)", None),
+        ("--x <x>  Source: owner/repo, a git or https URL, or a path", None),
+        ("--x <x>  Version (stable, latest, or a version number)", None),
+        ("--x  Print (json, text)", None),
+    ],
+)
+def test_values_in_prose(
+    fake_env: dict[str, str], tmp_path: Path, row: str, values: str | None
+) -> None:
+    page = f"Usage: claude doctor [options]\n\nOptions:\n  {row}"
+    text = generate(tmp_path / "claude.fish", {**fake_env, **broken("doctor", page)})
+    (line,) = lines_with(text, "-l x ")
+    assert (f" -a '{values}'" in line) if values else " -a " not in line
+
+
+def test_flags_of_a_page_without_an_options_heading(
+    fake_env: dict[str, str], tmp_path: Path
+) -> None:
+    pages = {
+        "rm": "Usage: claude rm <id> [--discard <commit>@<id>] [--force-remove <id>]\n\n"
+        "  Remove a session. Unlike `stop`, works on sessions that ended.\n"
+        "  --discard <commit>@<id>  discard the commits\n"
+        "  --force-remove <id>      delete the folder",
+        "respawn": "Usage: claude respawn <id>|--all\n\n  Restart a session.\n  - or all of them",
+    }
+    text = generate(tmp_path / "claude.fish", {**fake_env, "FAKE_CLAUDE_PAGES": json.dumps(pages)})
+    rm, respawn = (
+        "complete -c claude -n '__claude_for_fish_at rm'",
+        "'__claude_for_fish_at respawn'",
+    )
+    assert lines_with(text, rm) == [
+        f"{rm} -l discard -x -d 'discard the commits'",
+        f"{rm} -l force-remove -x -d 'delete the folder'",
+    ]
+    assert lines_with(text, respawn) == [f"complete -c claude -n {respawn} -l all"]
 
 
 def test_optional_argument_does_not_require_value(generated: str) -> None:
@@ -437,7 +487,139 @@ def fish_errors(path: Path) -> str:
     ).stderr
 
 
-@pytest.mark.skipif(shutil.which("fish") is None, reason="fish is not installed")
+AT = "__claude_for_fish_at"
+
+
+def new_format(names: str, description: str, parent: str = "") -> str:
+    guard = f"{AT} --no-argument {parent}".strip()
+    return f"complete -c claude -f -n '{guard}' -a '{names}' -d '{description}'"
+
+
+NEW_BASE = [*BASE[:2], new_format("plugin plugins", "Manage plugins")]
+NEW_EVALS = [
+    new_format("eval", "Run the evals", "plugin"),
+    flag("-l json -d 'Print JSON'", f"{AT} plugin eval"),
+]
+
+
+def test_notes_for_a_new_file_format_alone(tmp_path: Path) -> None:
+    text = notes(tmp_path, NEW_BASE + NEW_EVALS, BASE + EVALS)
+    assert "No command or flag was added, removed or reworded." in text
+
+
+def test_notes_for_an_alias_that_became_the_main_name(tmp_path: Path) -> None:
+    swapped = [line.replace("_at plugin", "_at plugins") for line in NEW_EVALS]
+    swapped[0] = swapped[0].replace("--no-argument plugin", "--no-argument plugins")
+    new = [*BASE[:2], new_format("plugins plugin", "Manage plugins"), *swapped]
+    for old in (NEW_BASE + NEW_EVALS, BASE + EVALS):
+        text = notes(tmp_path, new, old)
+        assert "No command or flag was added, removed or reworded." in text
+
+
+def test_update_accepts_an_alias_that_became_the_main_name(
+    generated: str, fake_env: dict[str, str], tmp_path: Path
+) -> None:
+    target = tmp_path / "claude.fish"
+    target.write_text(generated, encoding="utf-8")
+    pages = {"root": fixture("root").replace("  plugin|plugins ", "  plugins|plugin ")}
+    pages["plugins"] = fixture("plugin").replace("claude plugin|plugins ", "claude plugins|plugin ")
+    text = generate(target, {**fake_env, "FAKE_CLAUDE_PAGES": json.dumps(pages)})
+    assert lines_with(text, "-a 'plugins plugin'")
+
+
+def test_notes_for_two_commands_with_the_same_description(
+    fake_env: dict[str, str], tmp_path: Path
+) -> None:
+    files = []
+    for index, rows in enumerate(("  beta  Inspect", "  alpha  Inspect\n  beta  Inspect")):
+        page = f"Usage: claude [command]\n\nOptions:\n  --x  X\n\nCommands:\n{rows}"
+        files.append(tmp_path / f"{index}.fish")
+        generate(files[-1], {**fake_env, **broken("root", page)})
+    assert "## Removed\n\n- `claude alpha`: Inspect\n" in run("notes", *files).stdout
+
+
+needs_fish = pytest.mark.skipif(shutil.which("fish") is None, reason="fish is not installed")
+
+
+@pytest.fixture(scope="module")
+def complete(
+    fake_env: dict[str, str], tmp_path_factory: pytest.TempPathFactory
+) -> Callable[[str], set[str]]:
+    """Return what Tab offers after a command line, in a folder with a file and a folder."""
+    pages = {
+        "plugin marketplace": fixture("mcp")
+        .replace("claude mcp", "claude plugin marketplace")
+        .replace("\n  remove ", "\n  remove|rm "),
+        "plugin marketplace list": "Usage: claude plugin marketplace list [options]\n\n"
+        "Options:\n  --own  Own",
+        "plugin list": "Usage: claude plugin list [options]\n\nOptions:\n  --available  All",
+        "plugin marketplace remove": "Usage: claude plugin marketplace remove|rm [options]\n\n"
+        "Options:\n  --keep  Keep",
+    }
+    loaded = tmp_path_factory.mktemp("completions")
+    generate(loaded / "claude.fish", {**fake_env, "FAKE_CLAUDE_PAGES": json.dumps(pages)})
+    work = tmp_path_factory.mktemp("work")
+    (work / "gateway.yaml").touch()
+    (work / "folder").mkdir()
+    # fish has its own completions for claude, so it must find the generated file first.
+    code = "set fish_complete_path $argv[1]; function claude; end; complete -C $argv[2]"
+
+    def offered(line: str) -> set[str]:
+        done = subprocess.run(
+            ["fish", "--no-config", "-c", code, loaded, line],
+            cwd=work,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert done.stderr == ""
+        return {row.split("\t")[0] for row in done.stdout.splitlines()}
+
+    return offered
+
+
+@needs_fish
+@pytest.mark.parametrize(
+    ("line", "offers", "leaves_out"),
+    [
+        ("claude ", {"mcp", "plugin", "plugins"}, {"add"}),
+        ("claude mcp ", {"add", "get"}, {"mcp", "plugin"}),
+        ("claude --model sonnet m", {"mcp"}, set()),
+        ("claude --model=sonnet m", {"mcp"}, set()),
+        ("claude --effort high mcp a", {"add"}, set()),
+        ("claude --resume name m", {"mcp"}, set()),
+        # These words are the value of the flag, also for a flag with an optional value.
+        ("claude --debug m", set(), {"mcp"}),
+        ("claude --add-dir folder m", set(), {"mcp"}),
+        ("claude --add-dir folder --verbose m", {"mcp"}, set()),
+        ("claude --model mcp a", set(), {"add"}),
+        ("claude 'fix -x' m", set(), {"mcp"}),
+        ("claude -- m", set(), {"mcp"}),
+        ("claude plugin marketplace list --", {"--own", "--verbose"}, {"--available"}),
+        ("claude plugin list --", {"--available", "--verbose"}, {"--own"}),
+        ("claude plugins marketplace rm --", {"--keep"}, {"--own", "--available"}),
+        ("claude plugins marketplace ", {"list", "remove", "rm"}, {"eval"}),
+        ("claude mcp get add --", {"--model"}, {"--header", "--scope", "--transport"}),
+        ("claude mcp get add ", {"gateway.yaml"}, {"list"}),
+        ("claude mcp add --", {"--header", "--scope", "--model"}, set()),
+        ("claude mcp add name --scope user --", {"--transport"}, set()),
+        ("claude mcp add --scope ", {"local", "user", "project"}, {"gateway.yaml"}),
+        ("claude mcp add --transport ", {"stdio", "sse", "http"}, {"gateway.yaml"}),
+        ("claude --debug-file ", {"gateway.yaml", "folder/"}, set()),
+        ("claude --plugin-dir ", {"gateway.yaml", "folder/"}, set()),
+        ("claude --add-dir ", {"folder/"}, {"gateway.yaml"}),
+        ("claude --permission-mode ", {"plan", "auto"}, {"gateway.yaml"}),
+    ],
+)
+def test_tab_offers(
+    complete: Callable[[str], set[str]], line: str, offers: set[str], leaves_out: set[str]
+) -> None:
+    words = complete(line)
+    assert offers <= words
+    assert not leaves_out & words
+
+
+@needs_fish
 def test_files_parse_in_fish(generated: str, tmp_path: Path) -> None:
     path = tmp_path / "claude.fish"
     path.write_text(generated, encoding="utf-8")
