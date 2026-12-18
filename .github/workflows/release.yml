@@ -1,0 +1,52 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  # Makes the release later if the run after a merge failed.
+  schedule:
+    - cron: '47 2 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Publish a release if this version has none
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FILE: completions/claude.fish
+        run: |
+          tag=v$(./generate.py version "$FILE")
+          # An API error ends the step here. Only a list without the tag means there is no release.
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft | not) | .tag_name')
+          if grep -qxF -- "$tag" <<< "$releases"; then
+            echo "$tag is already released."
+            exit 0
+          fi
+          previous=$(head -n 1 <<< "$releases")
+          old=()
+          if [ -n "$previous" ]; then
+            git show "refs/tags/$previous:$FILE" > "$RUNNER_TEMP/old.fish"
+            old=("$RUNNER_TEMP/old.fish")
+          fi
+          ./generate.py notes "$FILE" "${old[@]}" > "$RUNNER_TEMP/notes.md"
+          gh release create "$tag" --target "$(git rev-parse HEAD)" --title "$tag" \
+            --notes-file "$RUNNER_TEMP/notes.md"

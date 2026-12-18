@@ -1,0 +1,91 @@
+name: Update
+
+on:
+  schedule:
+    - cron: '17 0 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: update
+
+jobs:
+  update:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      FILE: completions/claude.fish
+      BRANCH: update-completions
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Install the latest Claude Code
+        run: |
+          npm install -g @anthropic-ai/claude-code@latest
+          claude --version
+
+      - name: Generate the completions
+        id: generate
+        env:
+          DISABLE_AUTOUPDATER: '1'
+        run: |
+          ./generate.py update "$FILE"
+          if [ -z "$(git status --porcelain -- "$FILE")" ]; then
+            exit 0
+          fi
+          git diff --stat -- "$FILE"
+          git show "HEAD:$FILE" > "$RUNNER_TEMP/old.fish"
+          ./generate.py notes "$FILE" "$RUNNER_TEMP/old.fish" > "$RUNNER_TEMP/notes.md"
+          version=$(./generate.py version "$FILE")
+          {
+            echo "changed=true"
+            echo "title=feat: update completions to Claude Code $version"
+          } >> "$GITHUB_OUTPUT"
+
+      # GitHub starts no workflows for what GITHUB_TOKEN does, so the tests and the release need the app.
+      - name: Make a token of the updater app
+        id: token
+        if: steps.generate.outputs.changed == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.UPDATER_CLIENT_ID }}
+          private-key: ${{ secrets.UPDATER_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      # Each step replaces what an earlier run left behind, so a rerun is safe after a crash anywhere.
+      - name: Open the PR and let it merge itself
+        if: steps.generate.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          BOT: ${{ steps.token.outputs.app-slug }}[bot]
+          TITLE: ${{ steps.generate.outputs.title }}
+        run: |
+          bot_id=$(gh api "users/$BOT" --jq .id)
+          git config user.name "$BOT"
+          git config user.email "$bot_id+$BOT@users.noreply.github.com"
+          git switch -C "$BRANCH"
+          git add -- "$FILE"
+          git commit -m "$TITLE"
+          gh auth setup-git
+          git push --force origin "HEAD:refs/heads/$BRANCH"
+
+          # "gh pr list --head" would also find a PR from a fork with the same branch name.
+          pr=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f base=main \
+            -f "head=$GITHUB_REPOSITORY_OWNER:$BRANCH" --jq '.[0].number // empty')
+          if [ -n "$pr" ]; then
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/pulls/$pr" --silent \
+              -f "title=$TITLE" -F "body=@$RUNNER_TEMP/notes.md"
+          else
+            pr=$(gh pr create --base main --head "$BRANCH" --title "$TITLE" \
+              --body-file "$RUNNER_TEMP/notes.md")
+          fi
+          gh pr merge "$pr" --auto --squash

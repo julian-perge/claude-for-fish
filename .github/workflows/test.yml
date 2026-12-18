@@ -1,0 +1,72 @@
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions: {}
+
+# Both jobs are required checks, so their names are fixed and neither may be skipped.
+jobs:
+  test:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Install fish
+        uses: fish-actions/install-fish@4bb37a71daebb76c6fb7d83771cff31b8a78c28e # v1.2.0
+
+      - name: Run the tests
+        run: uv run pytest
+
+      - name: Parse the completions in fish
+        run: fish --no-config -n completions/claude.fish
+
+      - name: Install the plugin with fisher
+        shell: fish "{0}"
+        env:
+          FISHER: https://raw.githubusercontent.com/jorgebucaran/fisher/a04308be92daa6cfecdbb0ca58b1e8508664cff2/functions/fisher.fish # 4.4.8
+        run: |
+          curl -fsSL $FISHER | source
+          and fisher install .
+
+      # Only names that are sure to stay. A failure here blocks every update.
+      # fish loads completions only for a command that exists, and the runner has no claude.
+      - name: Complete in a new shell
+        shell: fish "{0}"
+        run: |
+          function claude; end
+          complete -C "claude --permission-mode " | string match -r '^plan(?:\t.*)?$'
+          and complete -C "claude mcp " | string match -r '^add(?:\t.*)?$'
+
+  scope:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      # On a pull request this is the merge commit, and its first parent is the base.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Allow an update PR to change only the completions
+        env:
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          if [ "$AUTHOR" != 'claude-for-fish-updater[bot]' ]; then
+            echo 'Not an update PR.'
+            exit 0
+          fi
+          files=$(git diff --name-only --no-renames HEAD^1 HEAD)
+          echo "$files"
+          [ "$files" = completions/claude.fish ]
