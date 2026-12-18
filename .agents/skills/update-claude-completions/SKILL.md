@@ -5,7 +5,7 @@ description: Use when the Update workflow of this repo fails, `generate.py updat
 
 # Repair the generator after a help format change
 
-The Update workflow regenerates `completions/claude.fish` every day. It fails, and leaves the file alone, when a help page is missing or does not parse. Do not edit `completions/claude.fish` by hand.
+The Update workflow regenerates `completions/claude.fish` every day. It fails, and leaves the file alone, when a help page is missing or does not parse, or when more than 5% of the commands and flags are gone. Do not edit `completions/claude.fish` by hand.
 
 Run `claude` only with `--version`, or with `--help` as the last argument. Other forms start a session, also `claude help mcp` and `claude completion`.
 
@@ -15,9 +15,11 @@ Run `claude` only with `--version`, or with `--help` as the last argument. Other
    ```sh
    tmp=$(mktemp -d)
    npm install --prefix "$tmp" @anthropic-ai/claude-code@<version>
+   cp completions/claude.fish "$tmp/claude.fish"
    PATH="$tmp/node_modules/.bin:$PATH" ./generate.py update "$tmp/claude.fish"
    ```
    If it works now, start the workflow again with `gh workflow run update.yml` and stop here.
+   If commands and flags are gone and the help pages show that Claude Code removed them, run `gh workflow run update.yml -f allow_removal=true` and stop here.
 3. Capture the page that failed as a fixture, with `_` between the words of the command and `root.txt` for `claude --help`.
    `PATH="$tmp/node_modules/.bin:$PATH" claude mcp add --help > tests/fixtures/mcp_add.txt`
 4. Add a test to `tests/test_generate.py` that fails with this fixture. If a check is wrong because a page is valid but new in shape, test that page too.
