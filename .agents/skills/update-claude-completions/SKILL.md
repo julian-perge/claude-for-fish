@@ -1,6 +1,6 @@
 ---
 name: update-claude-completions
-description: Use when the Update workflow of this repo fails, `generate.py update` ends with an error, or the fish completions miss a command or flag that `claude --help` shows. Repairs the generator after a change in the Claude Code help format. Normal updates need no one.
+description: Use when the Update workflow of this repo fails, `generate.py update` ends with an error, or the fish completions miss a command or flag that `claude --help` shows, and after a change of `update.yml` or of a check in `generate.py`. Repairs the generator after a change in the Claude Code help format. Normal updates need no one.
 ---
 
 # Repair the generator after a help format change
@@ -28,3 +28,12 @@ Run `claude` only with `--version`, or with `--help` as the last argument. Other
 7. Check it in fish.
    `fish --no-config -c 'source $argv[1]; complete -C "claude --permission-mode "' "$tmp/claude.fish"`
 8. Open a PR with the fix, the fixture and the test. Leave `completions/claude.fish` out. After the merge, run `gh workflow run update.yml`, which opens the update PR.
+
+## Prove a change of the update job
+
+The workflow tests use a fake `gh`. After a change of `update.yml` or of a check in `generate.py`, also prove it on GitHub. The job always checks out `main`, so merge a change of `generate.py` first.
+
+1. Make a throwaway branch from `main`. In its `update.yml`, add a step before "Generate the completions" that puts a `claude` wrapper first on `PATH`. The wrapper prints nothing for `mcp --help` and passes every other call on.
+2. Run `gh workflow run update.yml --ref <branch>`. It must fail at "Generate the completions", with `main` and the list of PRs unchanged.
+3. Run `gh workflow run update.yml` with nothing new. It must pass without a PR or a release.
+4. Delete the branch.
