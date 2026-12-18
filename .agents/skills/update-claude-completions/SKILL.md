@@ -1,0 +1,28 @@
+---
+name: update-claude-completions
+description: Use when the Update workflow of this repo fails, `generate.py update` ends with an error, or the fish completions miss a command or flag that `claude --help` shows. Repairs the generator after a change in the Claude Code help format. Normal updates need no one.
+---
+
+# Repair the generator after a help format change
+
+The Update workflow regenerates `completions/claude.fish` every day. It fails, and leaves the file alone, when a help page is missing or does not parse. Do not edit `completions/claude.fish` by hand.
+
+Run `claude` only with `--version`, or with `--help` as the last argument. Other forms start a session, also `claude help mcp` and `claude completion`.
+
+1. Read the error of the failed run. It names the help page.
+   `gh run list --workflow update.yml --limit 5`, then `gh run view <id> --log-failed`
+2. Install the same Claude Code version in a temporary folder, and reproduce the error. The log of the install step shows the version (`gh run view <id> --log`).
+   ```sh
+   tmp=$(mktemp -d)
+   npm install --prefix "$tmp" @anthropic-ai/claude-code@<version>
+   PATH="$tmp/node_modules/.bin:$PATH" ./generate.py update "$tmp/claude.fish"
+   ```
+   If it works now, start the workflow again with `gh workflow run update.yml` and stop here.
+3. Capture the page that failed as a fixture, with `_` between the words of the command and `root.txt` for `claude --help`.
+   `PATH="$tmp/node_modules/.bin:$PATH" claude mcp add --help > tests/fixtures/mcp_add.txt`
+4. Add a test to `tests/test_generate.py` that fails with this fixture. If a check is wrong because a page is valid but new in shape, test that page too.
+5. Fix `generate.py`. Keep the checks in `help_text` and `check_page` strict: without them, a broken page removes completions silently.
+6. Run `uv run pytest`, then step 2 again. Compare the result with `diff completions/claude.fish "$tmp/claude.fish"`. Only changes that Claude Code made may show.
+7. Check it in fish.
+   `fish --no-config -c 'source $argv[1]; complete -C "claude --permission-mode "' "$tmp/claude.fish"`
+8. Open a PR with the fix, the fixture and the test. Leave `completions/claude.fish` out. After the merge, run `gh workflow run update.yml`, which opens the update PR.
