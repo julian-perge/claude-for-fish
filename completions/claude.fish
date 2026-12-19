@@ -1,4 +1,4 @@
-# claude 2.1.352
+# claude 2.1.353
 # Check that the words before the cursor name the claude command in $argv, such as `mcp add`.
 # With --no-argument, check also that the next word can be a subcommand of it.
 function __claude_for_fish_at
@@ -134,7 +134,7 @@ complete -c claude -l safe-mode -d 'Start with all customizations (CLAUDE.md, sk
 complete -c claude -l session-id -x -d 'Use a specific session ID for the conversation (must be a valid UUID)'
 complete -c claude -l setting-sources -x -a 'user project local' -d 'Comma-separated list of setting sources to load (user, project, local).'
 complete -c claude -l settings -r -F -d 'Settings file or JSON string to load more settings from'
-complete -c claude -l strict-mcp-config -d 'Only use MCP servers from --mcp-config, ignoring all other MCP configurations'
+complete -c claude -l strict-mcp-config -d 'Only use built-in MCP servers and those from --mcp-config, ignoring all other...'
 complete -c claude -l system-prompt -x -d 'System prompt to use for the session'
 complete -c claude -l system-prompt-snapshot -x -a 'on off' -d 'Record the system prompt once per conversation and reuse it verbatim on every...'
 complete -c claude -l teleport -d 'Resume a teleport session, optionally specify session ID or link'
@@ -159,7 +159,7 @@ complete -c claude -n '__claude_for_fish_at agents' -l plugin-dir -r -F -d 'Load
 complete -c claude -n '__claude_for_fish_at agents' -l restricted -d 'Start dispatched sessions in restricted mode'
 complete -c claude -n '__claude_for_fish_at agents' -l setting-sources -x -a 'user project local' -d 'Comma-separated list of setting sources to load (user, project, local).'
 complete -c claude -n '__claude_for_fish_at agents' -l settings -r -F -d 'Settings file or JSON string to apply to the agent view and dispatched sessions'
-complete -c claude -n '__claude_for_fish_at agents' -l strict-mcp-config -d 'Only use MCP servers from --mcp-config in dispatched sessions'
+complete -c claude -n '__claude_for_fish_at agents' -l strict-mcp-config -d 'Only use built-in MCP servers and those from --mcp-config in dispatched sessions'
 complete -c claude -f -n '__claude_for_fish_at --no-argument' -a attach -d 'Open a background session in this terminal. <id> is the short id that `claude...'
 complete -c claude -f -n '__claude_for_fish_at --no-argument' -a auth -d 'Manage authentication'
 complete -c claude -f -n '__claude_for_fish_at --no-argument auth' -a login -d 'Sign in to your Anthropic account'
@@ -221,7 +221,7 @@ complete -c claude -n '__claude_for_fish_at plugin configure' -l json -d 'Output
 complete -c claude -n '__claude_for_fish_at plugin configure' -l values-stdin -d 'Read option values from stdin as a JSON object of single-line strings...'
 complete -c claude -f -n '__claude_for_fish_at --no-argument plugin' -a details -d 'Show a plugin\'s component inventory and projected token cost'
 complete -c claude -f -n '__claude_for_fish_at --no-argument plugin' -a disable -d 'Disable an enabled plugin'
-complete -c claude -n '__claude_for_fish_at plugin disable' -s a -l all -d 'Disable all enabled plugins'
+complete -c claude -n '__claude_for_fish_at plugin disable' -s a -l all -d 'Disable all enabled plugins, except built-ins that are on by default'
 complete -c claude -n '__claude_for_fish_at plugin disable' -l json -d 'Print one machine-readable result line on stdout instead of the human message...'
 complete -c claude -n '__claude_for_fish_at plugin disable' -s s -l scope -x -a 'user project local' -d 'Installation scope: user, project, local'
 complete -c claude -f -n '__claude_for_fish_at --no-argument plugin' -a enable -d 'Enable a disabled plugin'
