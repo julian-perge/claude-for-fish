@@ -193,6 +193,15 @@ def test_flags_of_a_page_without_an_options_heading(
     assert lines_with(text, respawn) == [f"complete -c claude -n {respawn} -l all"]
 
 
+def test_flag_that_the_help_omits_gives_way_to_the_help(
+    fake_env: dict[str, str], tmp_path: Path
+) -> None:
+    page = "Usage: claude mcp list [options]\n\nOptions:\n  --json  From the help"
+    text = generate(tmp_path / "claude.fish", {**fake_env, **broken("mcp list", page)})
+    (line,) = lines_with(text, "'__claude_for_fish_at mcp list'", "-l json")
+    assert line.endswith("-d 'From the help'")
+
+
 def test_optional_argument_does_not_require_value(generated: str) -> None:
     (line,) = lines_with(generated, "-l debug ")
     assert "-x" not in line
@@ -595,13 +604,20 @@ def complete(
         ("claude --model mcp a", set(), {"add"}),
         ("claude 'fix -x' m", set(), {"mcp"}),
         ("claude -- m", set(), {"mcp"}),
-        ("claude plugin marketplace list --", {"--own", "--verbose"}, {"--available"}),
-        ("claude plugin list --", {"--available", "--verbose"}, {"--own"}),
+        ("claude plugin marketplace list --", {"--own"}, {"--available", "--verbose"}),
+        ("claude plugin list --", {"--available"}, {"--own", "--verbose", "--model"}),
+        ("claude plugins list -", {"--available"}, {"-p", "-c", "--verbose"}),
+        ("claude mcp --", {"--help"}, {"--verbose", "--model", "add-from-claude-desktop"}),
+        ("claude mcp list --", {"--json"}, {"--verbose", "--model"}),
+        ("claude mcp get name --", {"--help"}, {"--json"}),
+        ("claude --", {"--model", "--verbose", "--help"}, {"--json", "--version"}),
+        ("claude --verbose --", {"--model"}, set()),
+        ("claude 'fix it' --", {"--model", "--verbose"}, set()),
         ("claude plugins marketplace rm --", {"--keep"}, {"--own", "--available"}),
         ("claude plugins marketplace ", {"list", "remove", "rm"}, {"eval"}),
-        ("claude mcp get add --", {"--model"}, {"--header", "--scope", "--transport"}),
+        ("claude mcp get add --", set(), {"--model", "--header", "--scope", "--transport"}),
         ("claude mcp get add ", {"gateway.yaml"}, {"list"}),
-        ("claude mcp add --", {"--header", "--scope", "--model"}, set()),
+        ("claude mcp add --", {"--header", "--scope"}, {"--model"}),
         ("claude mcp add name --scope user --", {"--transport"}, set()),
         ("claude mcp add --scope ", {"local", "user", "project"}, {"gateway.yaml"}),
         ("claude mcp add --transport ", {"stdio", "sse", "http"}, {"gateway.yaml"}),

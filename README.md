@@ -25,7 +25,7 @@ Run `fisher update` to get newer completions. If you have your own `~/.config/fi
 ## What completes
 
 - The commands, their subcommands and their aliases, such as `claude plugin marketplace add`.
-- The flags of each command, with a short description.
+- The flags of each command, with a short description. `FLAGS_MISSING_FROM_HELP` in `generate.py` lists the flags that work but that the help omits, such as `claude mcp list --json`.
 - The values of a flag when the help lists them, such as `--effort` and `--output-format`.
 - Files and directories for flags that take a path.
 

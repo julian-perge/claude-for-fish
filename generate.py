@@ -5,7 +5,6 @@
 """Generate the fish completions for the claude CLI from its own --help pages."""
 
 import argparse
-import os
 import re
 import subprocess
 import sys
@@ -79,6 +78,9 @@ class Command:
     @property
     def line(self) -> str:
         return " ".join(["claude", *self.path])
+
+
+FLAGS_MISSING_FROM_HELP = {("mcp", "list"): [Option([], ["json"], None, "Output as JSON")]}
 
 
 def run_claude(argv: list[str], timeout: float) -> str:
@@ -216,6 +218,12 @@ def build(path: list[str], description: str, names: list[str], timeout: float) -
     try:
         check_headings(parsed)
         command.options = parse_options(parsed)
+        listed = {flag for option in command.options for flag in option.flags}
+        command.options += [
+            option
+            for option in FLAGS_MISSING_FROM_HELP.get(tuple(path), [])
+            if listed.isdisjoint(option.flags)
+        ]
         children = parse_commands(parsed.get("Commands", []))
     except GenerateError as error:
         raise GenerateError(f"`{command.line} --help`: {error}") from None
@@ -330,12 +338,13 @@ def helper(root: Command) -> str:
 
 
 def option_lines(command: Command) -> list[str]:
-    guard = f" -n {quote(' '.join([AT, *command.path]))}" if command.path else ""
+    guard = quote(" ".join([AT, *command.path]))
     lines = []
     for option in command.options:
-        if option.long in (["help"], ["version"]):
+        is_help = option.long == ["help"]
+        if option.long == ["version"] or (is_help and command.path):
             continue
-        parts = ["complete -c claude" + guard]
+        parts = ["complete -c claude" if is_help else f"complete -c claude -n {guard}"]
         parts += [f"-s {name}" for name in option.short]
         parts += [f"-l {name}" for name in option.long]
         flags = set(option.flags)
@@ -404,7 +413,7 @@ def update(file: Path, timeout: float, allow_removal: bool) -> None:
     file.parent.mkdir(parents=True, exist_ok=True)
     partial = file.with_name(file.name + ".partial")
     partial.write_text(f"# claude {version}\n{body}", encoding="utf-8")
-    os.replace(partial, file)
+    partial.replace(file)
     print(f"{file} now has the completions of Claude Code {version}")
 
 
@@ -538,17 +547,19 @@ def align(old: list[Entry], new: list[Entry]) -> list[Entry]:
         aligned.append(replace(entry, path=path))
         if not entry.is_flag:
             first = entry.names[0]
-            main = next(
+            main_name = next(
                 (main_names[path, n] for n in entry.names if (path, n) in main_names), first
             )
-            paths[*entry.path, first] = (*path, main)
+            paths[*entry.path, first] = (*path, main_name)
     return aligned
 
 
-def unmatched(entries: list[Entry], others: list[Entry]) -> list[Entry]:
+def unmatched(candidates: list[Entry], others: list[Entry]) -> list[Entry]:
     known = {(other.path, name) for other in others for name in other.names}
     return [
-        entry for entry in entries if not any((entry.path, name) in known for name in entry.names)
+        entry
+        for entry in candidates
+        if not any((entry.path, name) in known for name in entry.names)
     ]
 
 
