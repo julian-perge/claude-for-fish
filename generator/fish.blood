@@ -1,0 +1,178 @@
+namespace generate
+
+const AT: str = "__claude_for_fish_at"
+const LONGEST_DESCRIPTION: u64 = 80
+const WIDTH: u64 = 80
+const DIRECTORY_VALUES: str = "directory directories dir"
+const FILE_VALUES: str = "path file files configs file-or-json json-or-file specs"
+const DEFAULT: Option<regex.Matcher> = compiled(r"\((?:default|choices):.*?\)")
+const WHITE_SPACE: Option<regex.Matcher> = compiled(r"\s+")
+
+priv fn has_word(words: str, word: str) -> bool { words.split(" ").contains(word) }
+
+priv fn without_end(text: str, letters: str) -> str {
+    text[..std.text.rskip_bytes(text, text.len(), { byte => letters.contains(std.text.from_scalar(byte.to_u32())) })].clone()
+}
+
+priv fn shortened(text: str) -> str {
+    let starts = [at for at in 0..text.len() if text.is_char_boundary(at)]
+    if starts.len() <= LONGEST_DESCRIPTION { return text.clone() }
+    let end = starts[LONGEST_DESCRIPTION - 3]
+    for i in 40..LONGEST_DESCRIPTION - 2 { if text.byte(starts[i]) == ' ' { end = starts[i] } }
+    "${without_end(text[..end], " ,;:")}..."
+}
+
+priv fn clean(description: str) -> str {
+    let text = replaced(DEFAULT, replaced(WHITE_SPACE, description, { _ => " " }), { _ => "" }).trim()
+    let stem = without_end(text, " ")
+    shortened(if stem.ends_with(":") { without_end(stem[..stem.len() - 1], " ") } else { text })
+}
+
+priv fn quoted(text: str) -> str { "'${text.replace("\\", "\\\\").replace("'", "\\'")}'" }
+
+priv fn wrapped(words: Vec<str>, width: u64) -> Vec<Vec<str>> {
+    let lines: Vec<Vec<str>> = []
+    let used: u64 = 0
+    for word in words {
+        if lines.is_empty() || used + 1 + word.len() > width {
+            lines.push([word.clone()])
+            used = word.len()
+        } else {
+            let last = lines.len() - 1
+            lines[last].push(word.clone())
+            used += 1 + word.len()
+        }
+    }
+    lines
+}
+
+struct Group { prefix: str, names: Vec<str> }
+
+priv fn case_words(groups: Vec<Group>, indent: u64) -> str {
+    let words: Vec<str> = []
+    for group in groups {
+        for line in wrapped(group.names, WIDTH - group.prefix.len()) {
+            words.push(if line.len() > 1 { "'${group.prefix} '{${std.text.join(line, ",")}}" } else { "'${group.prefix} ${line[0]}'" })
+        }
+    }
+    if words.is_empty() { "''" } else { std.text.join(words, " \\\n${" ".repeat(indent)}") }
+}
+
+priv fn value_flags(command: Command, takes_many: bool) -> Group {
+    let names: Vec<str> = []
+    for flag in command.flags {
+        if flag.value is .Some(value) && value.takes_many == takes_many { names.append_cloned(flag.names) }
+    }
+    Group { prefix: command.line(), names }
+}
+
+priv fn parents(command: Command) -> Vec<Command> {
+    let found: Vec<Command> = [command.clone()]
+    let at: u64 = 0
+    while at < found.len() {
+        let below = [child.clone() for child in found[at].children if !child.children.is_empty()]
+        found.append_move(move below)
+        at += 1
+    }
+    found
+}
+
+priv fn alias_cases(parents: Vec<Command>) -> str {
+    let cases: Vec<str> = []
+    for command in parents {
+        for child in command.children {
+            if child.names.len() == 1 { continue }
+            let aliases = case_words([Group { prefix: command.line(), names: child.names.slice(1, child.names.len()) }], 29)
+            cases.push("${" ".repeat(24)}case $aliases\n${" ".repeat(28)}set command '${child.line()}'")
+        }
+    }
+    std.text.join(cases, "\n")
+}
+
+priv fn helper(root: Command) -> str {
+    let parents = parents(root)
+    let one = case_words([value_flags(command, false) for command in parents], 25)
+    let many = case_words([value_flags(command, true) for command in parents], 25)
+    let commands = case_words([Group { prefix: command.line(), names: [child.names[0].clone() for child in command.children] } for command in parents], 29)
+    """
+    # Check that the words before the cursor name the claude command in $$argv, such as `mcp add`.
+    # With --no-argument, check also that the next word can be a subcommand of it.
+    function $AT
+        set -l command claude
+        set -l next command
+        for word in (commandline -opc)[2..]
+            switch $$word
+                case --
+                    set next argument
+                    break
+                case '-*'
+                    set next command
+                    switch "$$command $$word"
+                        # These flags take one value.
+                        case $one
+                            set next value
+                        # These flags take all words up to the next flag.
+                        case $many
+                            set next values
+                    end
+                case '*'
+                    if test $$next = value
+                        set next command
+                    else if test $$next = command
+                        switch "$$command $$word"
+                            case $commands
+                                set command "$$command $$word"
+    ${alias_cases(parents)}
+                            case '*'
+                                set next argument
+                                break
+                        end
+                    end
+            end
+        end
+        if test "$$argv[1]" = --no-argument
+            test $$next = command; or return 1
+            set -e argv[1]
+        end
+        test "$$command" = (string join ' ' claude $$argv)
+    end
+
+    """
+}
+
+priv fn completed_value(flag: Flag, value: Value) -> str {
+    let choices = flag.choices()
+    if value.is_optional { return "" }
+    if !choices.is_empty() { return " -x -a ${quoted(std.text.join(choices, " "))}" }
+    if flag.names.contains("--cwd") || has_word(DIRECTORY_VALUES, value.name) { return " -r -f -a '(__fish_complete_directories)'" }
+    if flag.names.contains("--mcp-config") || flag.names.contains("--marketplace") || has_word(FILE_VALUES, value.name) { return " -r -F" }
+    " -x"
+}
+
+priv fn described(description: str) -> str { if description.is_empty() { "" } else { " -d ${quoted(clean(description))}" } }
+
+priv fn flag_line(flag: Flag, guard: str) -> str {
+    let line = "complete -c claude$guard"
+    for name in flag.names { line.push(if name.starts_with("--") { " -l ${name[2..]}" } else { " -s ${name[1..]}" }) }
+    if flag.value is .Some(value) { line.push(completed_value(flag, value)) }
+    line.push(described(flag.description))
+    line
+}
+
+priv fn guarded(words: str, path: Vec<str>) -> str { " -n ${quoted("$words ${std.text.join(path, " ")}".trim())}" }
+
+priv fn completion_lines(command: Command) -> Vec<str> {
+    let lines: Vec<str> = []
+    for flag in command.flags {
+        if flag.is_only("--version") || flag.is_only("--help") && !command.path.is_empty() { continue }
+        lines.push(flag_line(flag, if flag.is_only("--help") { "" } else { guarded(AT, command.path) }))
+    }
+    for child in command.children {
+        let names = if child.names.len() > 1 { quoted(std.text.join(child.names, " ")) } else { child.names[0].clone() }
+        lines.push("complete -c claude -f${guarded("$AT --no-argument", command.path)} -a $names${described(child.description)}")
+        lines.append_move(completion_lines(child))
+    }
+    lines
+}
+
+priv fn rendered(root: Command) -> str { "${helper(root)}\n${std.text.join(completion_lines(root), "\n")}\n" }

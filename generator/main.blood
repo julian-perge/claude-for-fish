@@ -1,0 +1,98 @@
+namespace generate
+
+const SHOWN_REMOVED: u64 = 10
+const MOST_REMOVED_PERCENT: u64 = 5
+
+/// Generate the fish completions for the claude CLI from its own --help pages.
+@derive(cli.Command)
+@cli.Command(name: "generate")
+enum Request {
+    @cli.Command(help: "Rewrite FILE if the completions changed")
+    Update {
+        @cli.Command(help: "Accept that many commands and flags are gone from the help")
+        allow_removal: bool
+        @cli.Command(positional: true)
+        file: str
+    }
+    @cli.Command(help: "Print the Claude Code version in line 1 of FILE")
+    Version {
+        @cli.Command(positional: true)
+        file: str
+    }
+    @cli.Command(help: "Print release notes for NEW in Markdown")
+    Notes {
+        @cli.Command(positional: true)
+        new: str
+        @cli.Command(positional: true, help: "Leave out for a first release")
+        old: Option<str>
+    }
+}
+
+priv fn read(path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail problem("cannot read $path: ${kind.message()}"),
+        std.Malformed { .. } => fail problem("cannot read $path: it is not UTF-8"),
+    }
+}
+
+priv fn write(path: str, text: str) needs { std.sys.Fs } fails { Problem } {
+    try {
+        if (try std.path.parent(path)) is .Ok(folder) && !folder.is_empty() { std.sys.Fs.make_dir_all(folder)? }
+        std.sys.Fs.write_atomic(path, text)?
+    } catch { std.sys.IoError { kind, .. } => fail problem("cannot write $path: ${kind.message()}") }
+}
+
+priv fn stamped_version(path: str, text: str) -> str fails { Problem } {
+    let line = text.split("\n")[0]
+    if !line.starts_with("# claude ") || !is_version(line["# claude ".len()..]) { fail problem("line 1 of $path is not `# claude X.Y.Z`") }
+    line["# claude ".len()..].clone()
+}
+
+priv fn body_of(text: str) -> str { if (try text.find("\n")) is .Ok(end) { text[end + 1..].clone() } else { "" } }
+
+priv fn check_removed(old: str, new: str) fails { Problem } {
+    let after = entries(new)
+    let before = aligned(entries(old), after)
+    let gone = unmatched(before, after)
+    if gone.len() * 100 <= before.len() * MOST_REMOVED_PERCENT { return }
+    let shown = std.text.join(["`${entry.line()}`" for entry in gone.slice(0, std.num.min(SHOWN_REMOVED, gone.len()))], ", ")
+    let more = if gone.len() > SHOWN_REMOVED { " and ${gone.len() - SHOWN_REMOVED} more" } else { "" }
+    fail problem("${gone.len()} of ${before.len()} commands and flags are gone from the help: $shown$more. If Claude Code really removed them, use --allow-removal")
+}
+
+priv fn update(path: str, allow_removal: bool) -> str needs { Claude, std.sys.Fs } fails { Problem } {
+    let version = installed_version()?
+    let body = rendered(claude_tree()?)
+    if std.sys.Fs.exists(path) catch { std.sys.IoError { kind, .. } => fail problem("cannot read $path: ${kind.message()}") } {
+        let old = read(path)?
+        if body_of(old) == body { return "$path already has the completions of Claude Code $version\n" }
+        if !allow_removal { check_removed(old, body)? }
+    }
+    write(path, "# claude $version\n$body")?
+    "$path now has the completions of Claude Code $version\n"
+}
+
+priv fn answer(request: Request) -> str needs { Claude, std.sys.Fs } fails { Problem } {
+    match request {
+        .Update { allow_removal, file } => update(file, allow_removal)?,
+        .Version(file) => "${stamped_version(file, read(file)?)?}\n",
+        .Notes { new, old } => {
+            let text = read(new)?
+            let version = stamped_version(new, text)?
+            if old is .Some(path) { notes(version, entries(text), entries(read(path)?)) } else { first_notes(version, entries(text)) }
+        }
+    }
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { Claude, std.sys.Fs, std.sys.Stdio } {
+    let request = cli.parse<Request>(args) catch { usage => return cli.report(usage) }
+    try {
+        std.sys.Stdio.write_out(answer(request)?)?
+        0
+    } catch {
+        Problem { why } => { std.sys.Stdio.eprintln("error: $why"); 1 }
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("error: cannot write to stdout: ${kind.message()}"); 1 }
+    }
+}
+
+pub fn main() -> u8 needs { Claude, std.sys.Env, std.sys.Fs, std.sys.Stdio } { run(std.os.args()) }

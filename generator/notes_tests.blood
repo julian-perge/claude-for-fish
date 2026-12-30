@@ -1,0 +1,54 @@
+namespace generate
+
+const PRINT: str = "complete -c claude -n '__claude_for_fish_at' -s p -l print -d 'Print the response'"
+const EFFORT: str = "complete -c claude -n '__claude_for_fish_at' -l effort -x -a 'low high' -d 'Effort level'"
+const PLUGIN: str = "complete -c claude -f -n '__claude_for_fish_at --no-argument' -a 'plugin plugins' -d 'Manage plugins'"
+const EVAL: str = "complete -c claude -f -n '__claude_for_fish_at --no-argument plugin' -a eval -d 'Run the evals'"
+const EVAL_JSON: str = "complete -c claude -n '__claude_for_fish_at plugin eval' -l json -d 'Print JSON'"
+const NOTHING: str = "Completions for Claude Code 2.1.352.\n\nNo command or flag was added, removed or reworded.\n"
+
+priv fn told(new: Vec<str>, old: Vec<str>) -> str fails { Problem } {
+    provide { Quiet, Claude.Fake(Case { pages: Map.new() }) } {
+        write("new.fish", "# claude 2.1.352\n${std.text.join(new, "\n")}\n")?
+        write("old.fish", "# claude 2.1.347\n${std.text.join(old, "\n")}\n")?
+        let code = run(if old.is_empty() { ["notes", "new.fish"] } else { ["notes", "new.fish", "old.fish"] })
+        if code != 0 { fail problem(std.sys.Stdio.Capture.stderr_text() ?? "") }
+        std.sys.Stdio.Capture.stdout_text() ?? ""
+    }
+}
+
+test "notes name what was added and removed" {
+    let base: Vec<str> = [PRINT, EFFORT, PLUGIN]
+    let more: Vec<str> = [PRINT, EFFORT, PLUGIN, EVAL, EVAL_JSON]
+    assert told(more, base)? == "Completions for Claude Code 2.1.352.\n\n## Added\n\n- `claude plugin eval`: Run the evals\n- `claude plugin eval --json`: Print JSON\n"
+    assert told(base, more)? == "Completions for Claude Code 2.1.352.\n\n## Removed\n\n- `claude plugin eval`: Run the evals\n"
+    assert told([EFFORT, PLUGIN], base)? == "Completions for Claude Code 2.1.352.\n\n## Removed\n\n- `claude --print` (or `-p`): Print the response\n"
+}
+
+test "notes name what changed" {
+    let base: Vec<str> = [PRINT, EFFORT, PLUGIN]
+    let reworded = told([PRINT, EFFORT, PLUGIN.replace("Manage plugins", "Manage all plugins")], base)?
+    assert reworded == "Completions for Claude Code 2.1.352.\n\n## Changed\n\n- `claude plugin` (or `plugins`): now described as \"Manage all plugins\"\n"
+    let changed = told([PRINT.replace("-s p ", ""), EFFORT.replace("low high", "high max"), PLUGIN], base)?
+    assert changed == "Completions for Claude Code 2.1.352.\n\n## Changed\n\n- `claude --print`: removed name `-p`\n- `claude --effort`: new value `max`; removed value `low`\n"
+    assert told([PLUGIN, EFFORT, PRINT], base)? == NOTHING
+}
+
+test "notes put mentions and tags in code" {
+    let from = "complete -c claude -n '__claude_for_fish_at' -l from -x -d 'Use plugin@marketplace or <id> of `claude agents`, it\\'s fine'"
+    assert told([PRINT, from], [PRINT])?.ends_with("- `claude --from`: Use `plugin@marketplace` or `<id>` of claude agents, it's fine\n")
+}
+
+test "an alias that became the main name is no change" {
+    let new: Vec<str> = [PRINT, PLUGIN.replace("plugin plugins", "plugins plugin"), EVAL.replace("argument plugin", "argument plugins"), EVAL_JSON.replace("at plugin", "at plugins")]
+    assert told(new, [PRINT, PLUGIN, EVAL, EVAL_JSON])? == NOTHING
+}
+
+test "two commands with the same description stay apart" {
+    let alpha = EVAL.replace("-a eval", "-a alpha")
+    assert told([EVAL], [alpha, EVAL])?.ends_with("## Removed\n\n- `claude plugin alpha`: Run the evals\n")
+}
+
+test "the first release counts its commands and flags" {
+    assert told([PRINT, EFFORT, PLUGIN, EVAL, EVAL_JSON], [])? == "First release. It completes the 2 commands and 3 flags of Claude Code 2.1.352.\n"
+}

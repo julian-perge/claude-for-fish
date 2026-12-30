@@ -1,0 +1,109 @@
+namespace generate
+
+test "commands and subcommands complete below their parent" {
+    provide { std.sys.SystemFs } {
+        let text = completions(fixtures()?)?
+        for names in ["mcp", "'plugin plugins'", "auth", "doctor", "'update upgrade'"] {
+            assert only_line_with(text, "'__claude_for_fish_at --no-argument' -a $names ")?.starts_with("complete -c claude -f")
+        }
+        assert only_line_with(text, "-a add-json ")?.contains("'__claude_for_fish_at --no-argument mcp'")
+        assert only_line_with(text, "-a marketplace ")?.contains("'__claude_for_fish_at --no-argument plugin'")
+        assert lines_with(text, "-a Examples").is_empty()
+    }
+}
+
+test "flags complete their values" {
+    provide { std.sys.SystemFs } {
+        let text = completions(fixtures()?)?
+        for (flag, completion) in [
+            ("permission-mode", "-x -a 'acceptEdits auto bypassPermissions manual dontAsk plan' -d 'Permission mode to use for the session'")
+            ("effort", "-x -a 'low medium high xhigh max'")
+            ("output-format", "-x -a 'text json stream-json'")
+            ("input-format", "-x -a 'text stream-json'")
+            ("permission-prompts", "-x -a 'host none'")
+            ("setting-sources", "-x -a 'user project local'")
+            ("transport", "-x -a 'stdio sse http'")
+            ("add-dir", "-r -f -a '(__fish_complete_directories)'")
+            ("settings", "-r -F")
+            ("mcp-config", "-r -F")
+            ("debug-file", "-r -F")
+            ("plugin-dir", "-r -F")
+            ("debug", "-d ")
+        ] { assert only_line_with(text, "-l $flag ")?.contains("-l $flag $completion") }
+        assert only_line_with(text, "-l print ")?.contains("-s p -l print")
+        assert only_line_with(text, "-l allowedTools ")?.contains("-l allowedTools -l allowed-tools")
+    }
+}
+
+test "values are read from prose" {
+    provide { std.sys.SystemFs } {
+        for (row, values) in [
+            ("--x <x>  Scope (local, user, or project) (default: \"local\")", "local user project")
+            ("--x <x>  Type (stdio, sse, http). Defaults to stdio.", "stdio sse http")
+            ("--x <x>  Scope: user (default), project, or local", "user project local")
+            ("--x <x>  Scope: user, project, or local. Omit for all", "user project local")
+            ("--x <x>  Mocks (record | off; default: record). record: no", "record off")
+            ("--x <x>  Tools (Bash, Write, mcp__*)", "")
+            ("--x <x>  Window (auto, or at least 100k tokens)", "")
+            ("--x <x>  Models (comma-separated, in order)", "")
+            ("--x <x>  Source: owner/repo, a git or https URL, or a path", "")
+            ("--x <x>  Version (stable, latest, or a version number)", "")
+            ("--x  Print (json, text)", "")
+        ] {
+            let text = completions(fixtures_with([("doctor", "Usage: claude doctor [options]\n\nOptions:\n  $row")])?)?
+            let line = only_line_with(text, "-l x ")?
+            assert if values.is_empty() { !line.contains(" -a ") } else { line.contains(" -a '$values'") }
+        }
+    }
+}
+
+test "a page without an options heading has flags in its usage line" {
+    provide { std.sys.SystemFs } {
+        let text = completions(fixtures_with([
+            ("rm", "Usage: claude rm <id> [--discard <commit>@<id>] [--force-remove <id>]\n\n  Remove a session. Unlike `stop`, works on sessions that ended.\n  --discard <commit>@<id>  discard the commits\n  --force-remove <id>      delete the folder")
+            ("respawn", "Usage: claude respawn <id>|--all\n\n  Restart a session.\n  - or all of them")
+            ("doctor", "Usage: claude doctor <id>\n\n  Stop a background session.")
+        ])?)?
+        assert lines_with(text, "'__claude_for_fish_at rm'") == (["complete -c claude -n '__claude_for_fish_at rm' -l discard -x -d 'discard the commits'", "complete -c claude -n '__claude_for_fish_at rm' -l force-remove -x -d 'delete the folder'"])
+        assert lines_with(text, "'__claude_for_fish_at respawn'") == (["complete -c claude -n '__claude_for_fish_at respawn' -l all"])
+        assert lines_with(text, "-a doctor ").len() == 1 && lines_with(text, "'__claude_for_fish_at doctor'").is_empty()
+    }
+}
+
+test "a flag that the help omits gives way to the help" {
+    provide { std.sys.SystemFs } {
+        assert only_line_with(completions(fixtures()?)?, "'__claude_for_fish_at mcp list'")?.ends_with("-l json -d 'Output as JSON'")
+        let text = completions(fixtures_with([("mcp list", "Usage: claude mcp list [options]\n\nOptions:\n  --json  From the help")])?)?
+        assert only_line_with(text, "'__claude_for_fish_at mcp list'")?.ends_with("-l json -d 'From the help'")
+    }
+}
+
+test "a long description is cut at a word" {
+    provide { std.sys.SystemFs } {
+        for (description, shown) in [
+            ("${"a".repeat(70)},;: ${"b".repeat(10)}", "${"a".repeat(70)}...")
+            ("${"a".repeat(39)} ${"b".repeat(45)}", "${"a".repeat(39)} ${"b".repeat(37)}...")
+            ("${"a".repeat(77)} ${"b".repeat(10)}", "${"a".repeat(77)}...")
+            ("${"é".repeat(70)} ${"b".repeat(9)}", "${"é".repeat(70)} ${"b".repeat(9)}")
+            ("${"é".repeat(70)} ${"b".repeat(10)}", "${"é".repeat(70)}...")
+            ("It's a \\ (default: \"x\"):", "It\\'s a \\\\")
+        ] {
+            let text = completions(fixtures_with([("doctor", "Usage: claude doctor [options]\n\nOptions:\n  --example  $description")])?)?
+            assert only_line_with(text, "-l example ")?.ends_with("-l example -d '$shown'")
+        }
+    }
+}
+
+test "the walk reads every level" {
+    provide { std.sys.SystemFs } {
+        let path = ["plugin", "marketplace", "add", "git", "deeper"].to_vec()
+        let pages = fixtures()?
+        for depth in 2u64..path.len() {
+            let name = std.text.join(path.slice(0, depth), " ")
+            pages.insert(name.clone(), "Usage: claude $name [options] [command]\n\nOptions:\n  -h, --help  Help\n\nCommands:\n  ${path[depth]}  Go on")
+        }
+        let deepest = std.text.join(path, " ")
+        pages.insert(deepest.clone(), "Usage: claude $deepest\n\nOptions:\n  --branch  Branch")
+        assert only_line_with(completions(pages)?, "-l branch ")?.contains("'__claude_for_fish_at $deepest'")
+    }
+}

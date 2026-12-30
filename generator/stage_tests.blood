@@ -1,0 +1,64 @@
+namespace generate
+
+const FILE: str = "out/new/claude.fish"
+
+bundle Quiet = { std.sys.MemFs, std.sys.Stdio.Capture }
+
+struct Case { pages: Map<str, str>, version: str = "2.1.347 (Claude Code)", broken: str = "", old: str = "", options: Vec<str> = [] }
+
+struct Told { code: u8, out: str, err: str, file: str, folder: Vec<str> }
+
+layer Claude.Fake(stage: view Case): Claude {
+    fn run_all(calls: Vec<Vec<str>>) -> Vec<std.sys.Output> fails { std.sys.IoError } { [reply(stage, std.text.join(call, " ")) for call in calls] }
+}
+
+priv fn reply(stage: Case, call: str) -> std.sys.Output {
+    let done = std.sys.Output { status: .Code(0), stdout: stage.version.clone(), stderr: "" }
+    if call == "--version" { return done }
+    if !call.ends_with("--help") { return std.sys.Output { status: .Code(99), ..done } }
+    let name = call.replace("--help", "").trim()
+    if stage.broken == "$name fails" { return std.sys.Output { status: .Code(1), ..done } }
+    if stage.broken == "$name hangs" { return std.sys.Output { status: .Signal(9), timed_out: true, ..done } }
+    std.sys.Output { stdout: stage.pages.get_cloned(name) ?? "Usage: claude $name [options]\n\nOptions:\n  -h, --help  Display help\n", ..done }
+}
+
+priv fn fixture(name: str) -> str needs { std.sys.Fs } fails { Problem } { read("generator/fixtures/$name.txt")? }
+
+priv fn fixtures() -> Map<str, str> needs { std.sys.Fs } fails { Problem } {
+    let pages: Map<str, str> = Map.new()
+    for (name, file) in [("", "root"), ("auth", "auth"), ("mcp", "mcp"), ("mcp add", "mcp_add"), ("plugin", "plugin")] { pages.insert(name.clone(), fixture(file)?) }
+    pages
+}
+
+priv fn fixtures_with(changed: Vec<(str, str)>) -> Map<str, str> needs { std.sys.Fs } fails { Problem } {
+    let pages = fixtures()?
+    for (name, page) in changed { pages.insert(name.clone(), page.clone()) }
+    pages
+}
+
+priv fn page_of(name: str) -> str needs { std.sys.Fs } fails { Problem } { fixtures()?.get_cloned(name) ?? "" }
+
+priv fn updated(stage: Case) -> Told fails { Problem } {
+    provide { Quiet, Claude.Fake(stage) } {
+        if !stage.old.is_empty() { write(FILE, stage.old)? }
+        let args: Vec<str> = ["update", FILE]
+        args.append_cloned(stage.options)
+        let code = run(args)
+        let folder = [entry.name.clone() for entry in std.sys.Fs.list("out/new") ?? []]
+        Told { code, out: std.sys.Stdio.Capture.stdout_text() ?? "", err: std.sys.Stdio.Capture.stderr_text() ?? "", file: read(FILE) ?? "", folder }
+    }
+}
+
+priv fn completions(pages: Map<str, str>) -> str fails { Problem } {
+    let told = updated(Case { pages: pages.clone() })?
+    if told.code != 0 { fail problem(told.err) }
+    told.file
+}
+
+priv fn lines_with(text: str, needle: str) -> Vec<str> { [line.clone() for line in text.lines() if line.contains(needle)] }
+
+priv fn only_line_with(text: str, needle: str) -> str fails { Problem } {
+    let found = lines_with(text, needle)
+    if found.len() != 1 { fail problem("${found.len()} lines have `$needle`") }
+    found[0].clone()
+}

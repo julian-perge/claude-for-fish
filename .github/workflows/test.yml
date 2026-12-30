@@ -19,13 +19,16 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: ./.github/actions/setup-generator
 
       - name: Install fish
         uses: fish-actions/install-fish@4bb37a71daebb76c6fb7d83771cff31b8a78c28e # v1.2.0
 
       - name: Run the tests
-        run: uv run pytest
+        run: |
+          blood --frozen check
+          blood --frozen lint
+          blood --frozen test
 
       - name: Parse the completions in fish
         run: fish --no-config -n completions/claude.fish

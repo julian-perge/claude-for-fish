@@ -1,0 +1,91 @@
+namespace generate
+
+const FLAGS_MISSING_FROM_HELP: [(str, str, str); 1] = [("mcp list", "--json", "Output as JSON")]
+const TIME_LIMIT_SECONDS: u64 = 60
+
+service Claude default Claude.Live {
+    fn run_all(calls: Vec<Vec<str>>) -> Vec<std.sys.Output> fails { std.sys.IoError };
+}
+
+layer Claude.Live: Claude needs { std.sys.Process } {
+    fn run_all(calls: Vec<Vec<str>>) -> Vec<std.sys.Output> fails { std.sys.IoError } {
+        std.sys.run_batch([claude_command(call) for call in calls], 8)?
+    }
+}
+
+struct Command { path: Vec<str>, names: Vec<str>, description: str, flags: Vec<Flag>, children: Vec<Command> }
+
+fn Command.line(command: Command) -> str { command_line(command.path) }
+
+priv fn command_line(path: Vec<str>) -> str { std.text.join(["claude", std.text.join(path, " ")], " ").trim() }
+
+priv fn with(path: Vec<str>, word: str) -> Vec<str> {
+    let longer = path.clone()
+    longer.push(word.clone())
+    longer
+}
+
+priv fn claude_command(call: Vec<str>) -> std.sys.Command {
+    let command = std.sys.command("claude")
+    command.args = call.clone()
+    command.timeout_ns = TIME_LIMIT_SECONDS * 1_000_000_000
+    command
+}
+
+priv fn answers(calls: Vec<Vec<str>>) -> Vec<str> needs { Claude } fails { Problem } {
+    let outputs = Claude.run_all(calls) catch { std.sys.IoError { kind, .. } => fail problem("`claude` did not start: ${kind.message()}") }
+    let texts: Vec<str> = []
+    for i in 0..outputs.len() {
+        let name = command_line(calls[i])
+        if outputs[i].timed_out { fail problem("`$name` did not finish in $TIME_LIMIT_SECONDS seconds") }
+        match outputs[i].status {
+            .Code(0) => texts.push(outputs[i].stdout.clone()),
+            .Code(code) => fail problem("`$name` ended with exit code $code"),
+            .Signal(number) => fail problem("`$name` ended with signal $number"),
+            .Unknown => fail problem("`$name` ended without an exit code"),
+        }
+    }
+    texts
+}
+
+priv fn pages(paths: Vec<Vec<str>>) -> Vec<Page> needs { Claude } fails { Problem } {
+    let texts = answers([with(path, "--help") for path in paths])?
+    let pages: Vec<Page> = []
+    for i in 0..paths.len() { pages.push(parsed_page(command_line(paths[i]), texts[i])?) }
+    pages
+}
+
+priv fn walked(path: Vec<str>, child: Child, page: Page) -> Command needs { Claude } fails { Problem } {
+    let paths = [with(path, below.names[0]) for below in page.children]
+    let found = pages(paths)?
+    let children: Vec<Command> = []
+    for i in 0..paths.len() { children.push(walked(paths[i], page.children[i], found[i])?) }
+    Command { path: path.clone(), names: child.names.clone(), description: child.description.clone(), flags: flags_of(path, page), children }
+}
+
+priv fn flags_of(path: Vec<str>, page: Page) -> Vec<Flag> {
+    let flags = page.flags.clone()
+    for (command, name, description) in FLAGS_MISSING_FROM_HELP {
+        if command == std.text.join(path, " ") && !flags.any({ flag => flag.names.contains(name) }) {
+            flags.push(Flag { names: [name.clone()], value: .None, description: description.clone() })
+        }
+    }
+    flags
+}
+
+priv fn claude_tree() -> Command needs { Claude } fails { Problem } {
+    let root: Vec<str> = []
+    let page = pages([root.clone()])?
+    walked(root, Child { names: ["claude"], description: "" }, page[0])?
+}
+
+priv fn installed_version() -> str needs { Claude } fails { Problem } {
+    let words = std.text.split_whitespace(answers([["--version"]])?[0])
+    if words.is_empty() || !is_version(words[0]) { fail problem("`claude --version` did not report a valid version") }
+    words[0].clone()
+}
+
+priv fn is_version(text: str) -> bool {
+    let parts = text.split(".")
+    parts.len() == 3 && parts.all({ part => !part.is_empty() && std.text.skip_bytes(part, 0, { byte => byte >= '0' && byte <= '9' }) == part.len() })
+}

@@ -1,0 +1,112 @@
+namespace generate
+
+const OLD: str = "# claude 2.1.346\nold completions\n"
+
+priv fn cut_before(page: str, row: str) -> str { page[..page.find("\n  $row") ?? 0].clone() }
+
+priv fn added(rows: str) -> str { "Usage: claude mcp add [options]\n\n$rows\n\nOptions:\n  -h, --help  Help" }
+
+test "a page that cannot be read leaves the file alone" {
+    provide { std.sys.SystemFs } {
+        let mcp = page_of("mcp")?
+        for (name, page, message) in [
+            ("mcp", "", "claude mcp --help")
+            ("mcp add", "", "claude mcp add --help")
+            ("mcp", "Usage: claude [options] [command]\n\nOptions:\n  -h, --help", "claude mcp --help")
+            ("mcp add", "Usage: claude mcp add-json [options]\n\nOptions:\n  -h", "claude mcp add --help")
+            ("mcp add", "Usage: claude mcp add [options]\n\nFlags:\n  --env", "`Flags:`")
+            ("mcp add", "Usage: claude mcp add <id>:\n  text", "no usage line found")
+            ("mcp add", added("Server Options:\n  -s, --scope <s>"), "`claude mcp add --help`: cannot read `-s, --scope <s>`")
+            ("mcp", mcp.replace("\n  list ", "\n\nMore commands:\n  list "), "`claude mcp --help`: cannot read `list`")
+            ("mcp", mcp.replace("\n  list ", "\n  List "), "`claude mcp --help`: cannot read the command `List`")
+            ("mcp add", page_of("mcp add")?.replace("--scope <scope>", "--scope=<scope>"), "`claude mcp add --help`: cannot read the option `-s, --scope=<scope>`")
+            ("mcp add", "Usage: claude mcp add\n\nOptions:\n\tenv", "no options")
+            ("mcp", "Usage: claude mcp [command]\n\nOptions:\n  -h, --help", "no commands")
+            ("", "Usage: claude\n\nCommands:\n  doctor  Check", "no options")
+            ("", "Usage: claude\n\nOptions:\n  --example  Text", "no commands")
+            ("", "Usage: claude\n", "no options")
+        ] {
+            let told = updated(Case { pages: fixtures_with([(name.clone(), page.clone())])?, old: OLD })?
+            assert told.code == 1 && told.err.contains(message) && told.file == OLD && told.folder.len() == 1
+        }
+    }
+}
+
+test "a claude that fails leaves the file alone" {
+    provide { std.sys.SystemFs } {
+        for (version, broken, message) in [
+            ("2.1.347", "mcp fails", "`claude mcp --help` ended with exit code 1")
+            ("2.1.347", "mcp hangs", "`claude mcp --help` did not finish")
+            ("", "", "did not report a valid version")
+            ("Claude Code", "", "did not report a valid version")
+        ] {
+            let told = updated(Case { pages: fixtures()?, version: version.clone(), broken: broken.clone(), old: OLD })?
+            assert told.code == 1 && told.err.contains(message) && told.file == OLD && told.folder.len() == 1
+        }
+    }
+}
+
+test "an update refuses to drop many entries at once" {
+    provide { std.sys.SystemFs } {
+        let old = completions(fixtures()?)?
+        let root = page_of("")?
+        let without_mcp = std.text.join([line.clone() for line in root.lines() if !line.starts_with("  mcp ")], "\n")
+        for (page, missing) in [(cut_before(root, "mcp  "), "`claude mcp`"), (without_mcp, "`claude mcp add --scope`")] {
+            let pages = fixtures_with([("", page.clone())])?
+            let told = updated(Case { pages: pages.clone(), old: old.clone() })?
+            assert told.code == 1 && told.err.contains(missing) && told.err.contains(" more. ") && told.err.contains("--allow-removal")
+            assert told.err.len() < 1000 && told.file == old
+            let allowed = updated(Case { pages, old: old.clone(), options: ["--allow-removal"] })?
+            assert allowed.code == 0 && lines_with(allowed.file, "-a mcp ").is_empty()
+        }
+    }
+}
+
+test "an update drops a single flag" {
+    provide { std.sys.SystemFs } {
+        let old = completions(fixtures()?)?
+        let told = updated(Case { pages: fixtures_with([("mcp add", cut_before(page_of("mcp add")?, "--web"))])?, old: old.clone() })?
+        assert lines_with(old, "-l web ").len() == 1 && told.code == 0 && lines_with(told.file, "-l web ").is_empty()
+    }
+}
+
+test "a new version alone writes nothing" {
+    provide { std.sys.SystemFs } {
+        let old = completions(fixtures()?)?
+        let same = updated(Case { pages: fixtures()?, version: "2.1.999", old: old.clone() })?
+        assert same.code == 0 && same.file == old && same.out == "$FILE already has the completions of Claude Code 2.1.999\n"
+        let changed = updated(Case { pages: fixtures()?, version: "2.1.999", old: old.replace("-l effort ", "-l exertion ") })?
+        assert changed.code == 0 && changed.file == old.replace("# claude 2.1.347\n", "# claude 2.1.999\n")
+    }
+}
+
+test "an update accepts an alias that became the main name" {
+    provide { std.sys.SystemFs } {
+        let told = updated(Case {
+            pages: fixtures_with([
+                ("", page_of("")?.replace("  plugin|plugins ", "  plugins|plugin "))
+                ("plugins", page_of("plugin")?.replace("claude plugin|plugins ", "claude plugins|plugin "))
+            ])?
+            old: completions(fixtures()?)?
+        })?
+        assert told.code == 0 && lines_with(told.file, "-a 'plugins plugin'").len() == 1
+    }
+}
+
+test "the version is read from line 1" {
+    for (line, version) in [
+        ("# claude 2.1.347", "2.1.347\n")
+        ("", "")
+        ("complete -c claude", "")
+        ("# claude", "")
+        ("# claude 2.1", "")
+        ("# claude 2.1.347; id", "")
+        ("#2.1.347", "")
+    ] {
+        provide { Quiet, Claude.Fake(Case { pages: Map.new() }) } {
+            write(FILE, "$line\ncomplete -c claude\n")?
+            assert run(["version", FILE]) == (if version.is_empty() { 1 } else { 0 })
+            assert std.sys.Stdio.Capture.stdout_text()? == version
+        }
+    }
+}

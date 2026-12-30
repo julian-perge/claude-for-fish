@@ -28,14 +28,14 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: ./.github/actions/setup-generator
 
       - name: Publish a release if this version has none
         env:
           GH_TOKEN: ${{ github.token }}
           FILE: completions/claude.fish
         run: |
-          tag=v$(./generate.py version "$FILE")
+          tag=v$(./generate version "$FILE")
           # An API error ends the step here. Only a list without the tag means there is no release.
           releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
             --jq '.[] | select(.draft | not) | .tag_name')
@@ -49,6 +49,6 @@ jobs:
             git show "refs/tags/$previous:$FILE" > "$RUNNER_TEMP/old.fish"
             old=("$RUNNER_TEMP/old.fish")
           fi
-          ./generate.py notes "$FILE" "${old[@]}" > "$RUNNER_TEMP/notes.md"
+          ./generate notes "$FILE" "${old[@]}" > "$RUNNER_TEMP/notes.md"
           gh release create "$tag" --target "$(git rev-parse HEAD)" --title "$tag" \
             --notes-file "$RUNNER_TEMP/notes.md"
