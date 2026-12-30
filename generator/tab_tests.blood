@@ -1,0 +1,90 @@
+namespace generate
+
+const TAB: str = "set fish_complete_path $$argv[1]; function claude; end; complete -C $$argv[2]"
+
+priv fn in_shell(program: str, args: Vec<str>, folder: str) -> std.sys.Command {
+    let command = std.sys.command(program)
+    command.args = args.clone()
+    command.cwd = folder.clone()
+    command
+}
+
+priv fn stage_pages() -> Map<str, str> needs { std.sys.Fs } fails { Problem } {
+    fixtures_with([
+        ("plugin marketplace", page_of("mcp")?.replace("claude mcp", "claude plugin marketplace").replace("\n  remove ", "\n  remove|rm "))
+        ("plugin marketplace list", "Usage: claude plugin marketplace list [options]\n\nOptions:\n  --own  Own")
+        ("plugin list", "Usage: claude plugin list [options]\n\nOptions:\n  --available  All")
+        ("plugin marketplace remove", "Usage: claude plugin marketplace remove|rm [options]\n\nOptions:\n  --keep  Keep")
+    ])?
+}
+
+priv fn wrong(line: str, offered: Vec<str>, offers: str, leaves_out: str) -> Vec<str> {
+    let missing = ["`$line` lacks $word" for word in std.text.split_whitespace(offers) if !offered.contains(word)]
+    missing.append_move(["`$line` offers $word" for word in std.text.split_whitespace(leaves_out) if offered.contains(word)])
+    missing
+}
+
+test "Tab offers what fits the command line" {
+    provide { std.sys.Host } {
+        let folder = std.test.TempDir.with_prefix("tab")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let (completions_folder, work) = (folder.join("completions")?, folder.join("work")?)
+        write("$completions_folder/claude.fish", completions(stage_pages()?)?)?
+        write("$work/gateway.yaml", "")?
+        std.sys.Fs.make_dir_all("$work/folder")?
+        let cases = [
+            ("claude ", "mcp plugin plugins", "add")
+            ("claude mcp ", "add get", "mcp plugin")
+            ("claude --model sonnet m", "mcp", "")
+            ("claude --model=sonnet m", "mcp", "")
+            ("claude --effort high mcp a", "add", "")
+            ("claude --resume name m", "mcp", "")
+            ("claude --debug m", "", "mcp")
+            ("claude --add-dir folder m", "", "mcp")
+            ("claude --add-dir folder --verbose m", "mcp", "")
+            ("claude --model mcp a", "", "add")
+            ("claude 'fix -x' m", "", "mcp")
+            ("claude -- m", "", "mcp")
+            ("claude plugin marketplace list --", "--own --help", "--available --verbose")
+            ("claude plugin list --", "--available", "--own --verbose --model")
+            ("claude plugins list -", "--available", "-p -c --verbose")
+            ("claude mcp --", "--help", "--verbose --model add-from-claude-desktop")
+            ("claude mcp list --", "--json", "--verbose --model")
+            ("claude mcp get name --", "--help", "--json")
+            ("claude --", "--model --verbose --help", "--json --version")
+            ("claude --verbose --", "--model", "")
+            ("claude 'fix it' --", "--model --verbose", "")
+            ("claude plugins marketplace rm --", "--keep", "--own --available")
+            ("claude plugins marketplace ", "list remove rm", "eval")
+            ("claude mcp get add --", "", "--model --header --scope --transport")
+            ("claude mcp get add ", "gateway.yaml", "list")
+            ("claude mcp add --", "--header --scope", "--model")
+            ("claude mcp add name --scope user --", "--transport", "")
+            ("claude mcp add --scope ", "local user project", "gateway.yaml")
+            ("claude mcp add --transport ", "stdio sse http", "gateway.yaml")
+            ("claude --debug-file ", "gateway.yaml folder/", "")
+            ("claude --plugin-dir ", "gateway.yaml folder/", "")
+            ("claude --add-dir ", "folder/", "gateway.yaml")
+            ("claude --permission-mode ", "plan auto", "gateway.yaml")
+        ]
+        let runs = std.sys.run_batch([in_shell("fish", ["--no-config", "-c", TAB, completions_folder.clone(), tab.0.clone()], work) for tab in cases], 8)?
+        let faults: Vec<str> = []
+        for i in 0..cases.len() {
+            if !(runs[i].status is .Code(0)) || !runs[i].stderr.is_empty() { faults.push("`${cases[i].0}` failed: ${runs[i].stderr}") }
+            faults.append_move(wrong(cases[i].0, [row.split("\t")[0].clone() for row in runs[i].stdout.lines()], cases[i].1, cases[i].2))
+        }
+        assert std.text.join(faults, "\n") == ""
+    }
+}
+
+test "fish can read the generated and the committed file" {
+    provide { std.sys.Host } {
+        let folder = std.test.TempDir.with_prefix("parse")?
+        defer std.test.TempDir.close_quiet(move folder)
+        write(folder.join("claude.fish")?, completions(fixtures()?)?)?
+        for path in [folder.join("claude.fish")?, "completions/claude.fish"] {
+            let done = std.sys.Process.run_status(in_shell("fish", ["--no-config", "-n", path.clone()], ""))?
+            assert done.status is .Code(0) && done.stderr == ""
+        }
+    }
+}

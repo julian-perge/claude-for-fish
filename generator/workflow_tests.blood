@@ -1,0 +1,144 @@
+namespace generate
+
+const BOT: str = "claude-for-fish-updater[bot]"
+const GENERATE: str = "Generate the completions"
+const OPEN: str = "Open the PR and let it merge itself"
+const CLOSE: str = "Close an update PR that is no longer needed"
+
+const CLONE: str = """
+    git config --global user.name a
+    git config --global user.email a@example.com
+    git init -q --bare "$$RUNNER_TEMP/remote"
+    git clone -q "$$RUNNER_TEMP/remote" "$$RUNNER_TEMP/checkout"
+    cd "$$RUNNER_TEMP/checkout"
+    cp "$$FIXTURES/generate" .
+    echo old > claude.fish
+    git add .
+    git commit -qm first
+    echo "$$NEW" > claude.fish
+    echo notes > "$$RUNNER_TEMP/notes.md"
+    touch "$$GITHUB_OUTPUT"
+    """
+
+@derive(std.Json)
+struct Pull { number: u64, state: str, edited: Option<bool>, auto_merge: Option<bool>, comment: Option<str> }
+
+struct Ran { code: u8, out: str, outputs: str, pulls: str }
+
+priv fn workflow(name: str) -> str needs { std.sys.Fs } fails { Problem } { read(".github/workflows/$name.yml")? }
+
+priv fn step(name: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let lines: Vec<str> = []
+    let is_inside = false
+    for line in workflow("update")?.lines() {
+        if is_inside && !line.is_empty() && !line.starts_with("        ") { break }
+        if is_inside { lines.push(if line.is_empty() { "" } else { line[8..].clone() }) }
+        if line == "      - name: $name" { is_inside = true }
+    }
+    if lines.is_empty() { fail problem("update.yml has no step `$name`") }
+    std.text.join(lines, "\n")
+}
+
+priv fn script(name: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let lines = (step(name)?.split("run: |\n").get_cloned(1) ?? "").split("\n")
+    std.text.join([if line.is_empty() { "" } else { line[2..].clone() } for line in lines], "\n")
+}
+
+priv fn opened_by(author: str) -> str { r#"[{"number":7,"state":"open","user":{"login":"AUTHOR"}}]"#.replace("AUTHOR", author) }
+
+priv fn bash(text: str, folder: str, cwd: str, variables: Vec<str>) -> std.sys.Output needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let fixtures = std.path.resolve("generator/fixtures")?
+    let args: Vec<str> = [
+        "PATH=$fixtures/bin:${std.sys.Env.var("PATH") ?? ""}"
+        "FIXTURES=$fixtures"
+        "FAKE_GH_STATE=$folder/pulls.json"
+        "GIT_CONFIG_GLOBAL=$folder/gitconfig"
+        "GITHUB_OUTPUT=$folder/output"
+        "GITHUB_REPOSITORY=owner/repo"
+        "GITHUB_REPOSITORY_OWNER=owner"
+        "RUNNER_TEMP=$folder"
+        "FILE=claude.fish"
+        "BRANCH=update-completions"
+        "BOT=$BOT"
+        "TITLE=feat: update"
+    ]
+    args.append_cloned(variables)
+    args.append_cloned(["bash", "-e", "-c", text.clone()])
+    std.sys.Process.run_status(in_shell("env", args, cwd))?
+}
+
+priv fn ran(name: str, pulls: str, file: str, variables: Vec<str>) -> Ran needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Problem } {
+    let folder = std.test.TempDir.with_prefix("workflow")?
+    defer std.test.TempDir.close_quiet(move folder)
+    let path = std.path.resolve(folder.path())?
+    let cloned = bash(CLONE, path, path, ["NEW=$file"])?
+    if !(cloned.status is .Code(0)) { fail problem(cloned.stderr) }
+    write("$path/pulls.json", pulls)?
+    let done = bash(script(name)?, path, "$path/checkout", variables)?
+    let code = if done.status is .Code(code) { code } else { 255 }
+    Ran { code, out: done.stdout, outputs: read("$path/output")?, pulls: read("$path/pulls.json")? }
+}
+
+test "allow_removal reaches the generator" {
+    provide { std.sys.Host } {
+        for (value, passed) in [("true", true), ("false", false), ("", false)] {
+            let done = ran(GENERATE, "[]", "old", ["ALLOW_REMOVAL=$value"])?
+            assert done.code == 0 && done.out.contains("--allow-removal") == passed
+        }
+        assert step(GENERATE)?.contains("ALLOW_REMOVAL: $${{ inputs.allow_removal }}")
+    }
+}
+
+test "the generate step says if something changed" {
+    provide { std.sys.Host } {
+        for (change, expected) in [("", "changed=false"), ("new", "changed=true")] {
+            let done = ran(GENERATE, "[]", "old", ["ALLOW_REMOVAL=", "CHANGE=$change"])?
+            assert done.code == 0 && done.outputs.lines().contains(expected)
+        }
+    }
+}
+
+test "an update reuses the open PR of the bot" {
+    provide { std.sys.Host } {
+        let done = ran(OPEN, opened_by(BOT), "new", [])?
+        let pulls = std.json.decode<Vec<Pull>>(done.pulls)?
+        assert done.code == 0 && pulls.len() == 1
+        assert pulls[0].number == 7 && pulls[0].edited == .Some(true) && pulls[0].auto_merge == .Some(true)
+    }
+}
+
+test "an update opens a PR when there is none" {
+    provide { std.sys.Host } {
+        let done = ran(OPEN, "[]", "new", [])?
+        let pulls = std.json.decode<Vec<Pull>>(done.pulls)?
+        assert done.code == 0 && pulls.len() == 1 && pulls[0].number == 99 && pulls[0].auto_merge == .Some(true)
+    }
+}
+
+test "an update leaves the PR of someone else alone" {
+    provide { std.sys.Host } {
+        let done = ran(OPEN, opened_by("visitor"), "new", [])?
+        assert done.code != 0 && done.pulls == opened_by("visitor")
+    }
+}
+
+test "no change closes the open PR of the bot and no other" {
+    provide { std.sys.Host } {
+        let done = ran(CLOSE, opened_by(BOT), "old", [])?
+        let pulls = std.json.decode<Vec<Pull>>(done.pulls)?
+        assert done.code == 0 && pulls.len() == 1 && pulls[0].state == "closed" && (pulls[0].comment ?? "").contains("2.1.353")
+        for others in [opened_by("visitor"), "[]"] {
+            let kept = ran(CLOSE, others, "old", [])?
+            assert kept.code == 0 && kept.pulls == others
+        }
+        let block = step(CLOSE)?
+        assert block.contains("if: steps.generate.outputs.changed == 'false'") && block.contains("GH_TOKEN: $${{ github.token }}")
+    }
+}
+
+test "a release takes main also in a rerun" {
+    provide { std.sys.Host } {
+        let checkout = workflow("release")?.split("actions/checkout@")[1].split("- uses:")[0].clone()
+        assert checkout.lines().contains("          ref: main")
+    }
+}

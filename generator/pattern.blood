@@ -1,0 +1,36 @@
+namespace generate
+
+priv fn compiled(pattern: str) -> Option<regex.Matcher> {
+    let matcher = (try regex.Matcher.compile(pattern, regex.CompileOptions {})).ok()
+    assert matcher.is_some()
+    matcher
+}
+
+priv fn matches(pattern: Option<regex.Matcher>, text: str) -> bool {
+    let .Some(matcher) = pattern else { return false }
+    regex.is_match(matcher, text)
+}
+
+priv fn first_group(pattern: Option<regex.Matcher>, text: str) -> Option<str> {
+    let .Some(matcher) = pattern else { return .None }
+    let .Some(found) = matcher.captures(text) else { return .None }
+    found.text(text, 1)
+}
+
+priv fn first_groups(pattern: Option<regex.Matcher>, text: str) -> Vec<str> {
+    let .Some(matcher) = pattern else { return [] }
+    [found.text(text, 1) ?? "" for found in matcher.captures_all(text)]
+}
+
+priv fn replaced(pattern: Option<regex.Matcher>, text: str, change: str -> str) -> str {
+    let .Some(matcher) = pattern else { return text.clone() }
+    let done = ""
+    let from: u64 = 0
+    for span in regex.find_all(matcher, text).view_of() {
+        done.push(text[from..span.lo])
+        done.push(change(text[span.lo..span.hi].clone()))
+        from = span.hi
+    }
+    done.push(text[from..])
+    done
+}

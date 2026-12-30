@@ -1,0 +1,8 @@
+Package {
+    name: "generate"
+    entry: "generate.main"
+    src: "generator"
+    toolchain: "0.0.28"
+    caps: [.Env, .Fs, .Process, .Stdio]
+    deps: [Dep { name: "regex", source: .Blood }]
+}

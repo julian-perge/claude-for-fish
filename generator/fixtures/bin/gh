@@ -1,0 +1,30 @@
+#!/bin/bash
+set -e
+
+change() {
+  jq --arg number "$1" "map(if (.number | tostring) == \$number then . + $2 else . end)" "$FAKE_GH_STATE" > "$FAKE_GH_STATE.new"
+  mv "$FAKE_GH_STATE.new" "$FAKE_GH_STATE"
+}
+
+after() {
+  while [ "$1" != "$2" ]; do set -- "$1" "${@:3}"; done
+  echo "$3"
+}
+
+case "$1 $2 $3" in
+  'api --method GET') jq 'map(select(.state == "open"))' "$FAKE_GH_STATE" | jq -r "$(after --jq "$@")" ;;
+  'api --method PATCH') change "${4##*/}" '{edited: true}' ;;
+  'pr merge '*) change "$3" '{auto_merge: true}' ;;
+  'pr close '*) change "$3" "{state: \"closed\", comment: $(after --comment "$@" | jq -R .)}" ;;
+  'pr create '*)
+    if jq -e 'any(.state == "open")' "$FAKE_GH_STATE" > /dev/null; then
+      echo 'a pull request for this branch already exists' >&2
+      exit 1
+    fi
+    jq '. + [{number: 99, state: "open", user: {login: env.BOT}}]' "$FAKE_GH_STATE" > "$FAKE_GH_STATE.new"
+    mv "$FAKE_GH_STATE.new" "$FAKE_GH_STATE"
+    echo 99
+    ;;
+  'auth setup-git '*) ;;
+  *) echo 42 ;;
+esac

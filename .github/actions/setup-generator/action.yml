@@ -1,0 +1,24 @@
+name: Set up the generator
+description: Install Blood and build ./generate
+
+runs:
+  using: composite
+  steps:
+    - name: Install Blood
+      shell: bash
+      env:
+        # The same version as `toolchain` in package.blood.
+        BLOOD_VERSION: 0.0.28
+        # The digest of tools/install/install.sh at v0.0.28 in https://github.com/anomalyco/blood.
+        INSTALLER_SHA256: 29e42b571c5a519500dd65a94a285d20ade25f9a953f78c935f139309b526251
+      run: |
+        curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
+        echo "$INSTALLER_SHA256  $RUNNER_TEMP/install.sh" | shasum -a 256 -c
+        sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+    - name: Build the generator
+      shell: bash
+      run: |
+        blood pkg fetch
+        blood --frozen build -o generate

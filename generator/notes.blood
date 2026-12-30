@@ -1,0 +1,71 @@
+namespace generate
+
+const SPECIAL_IN_MARKDOWN: Option<regex.Matcher> = compiled(r"\S*[<>@#\[\]\\]\S*")
+
+priv fn in_code(words: Vec<str>) -> str { std.text.join(["`$word`" for word in words], ", ") }
+
+priv fn markdown(description: str) -> str { replaced(SPECIAL_IN_MARKDOWN, description.replace("`", ""), { word => "`$word`" }) }
+
+priv fn label(entry: Entry) -> str {
+    let lead = entry.lead()
+    let others = [name.clone() for name in entry.names if name != lead]
+    if others.is_empty() { "`${entry.line()}`" } else { "`${entry.line()}` (or ${in_code(others)})" }
+}
+
+priv fn listed(entry: Entry) -> str {
+    if entry.description.is_empty() { "- ${label(entry)}" } else { "- ${label(entry)}: ${markdown(entry.description)}" }
+}
+
+priv fn change(old: Entry, new: Entry) -> Option<str> {
+    let parts: Vec<str> = []
+    for (word, before, after) in [("name", old.names.clone(), new.names.clone()), ("value", old.values.clone(), new.values.clone())] {
+        let gained = [item.clone() for item in after if !before.contains(item)]
+        let lost = [item.clone() for item in before if !after.contains(item)]
+        if !gained.is_empty() { parts.push("new $word ${in_code(gained)}") }
+        if !lost.is_empty() { parts.push("removed $word ${in_code(lost)}") }
+    }
+    if old.description != new.description { parts.push("now described as \"${markdown(new.description)}\"") }
+    if parts.is_empty() { .None } else { .Some("- ${label(new)}: ${std.text.join(parts, "; ")}") }
+}
+
+priv fn changes(old: Vec<Entry>, new: Vec<Entry>) -> Vec<str> {
+    let before: Map<str, Entry> = Map.new()
+    for entry in old { for key in entry.keys() { before.insert(key.clone(), entry.clone()) } }
+    let lines: Vec<str> = []
+    for entry in new {
+        let known = [key.clone() for key in entry.keys() if before.contains(key)]
+        if known.is_empty() { continue }
+        if before.get_cloned(known[0]) is .Some(previous) && change(previous, entry) is .Some(line) { lines.push(line.clone()) }
+    }
+    lines
+}
+
+priv fn is_below(entry: Entry, commands: Set<str>) -> bool {
+    for depth in 1..=entry.path.len() { if commands.contains(command_line(entry.path.slice(0, depth))) { return true } }
+    false
+}
+
+priv fn outermost(removed: Vec<Entry>) -> Vec<Entry> {
+    let gone: Set<str> = Set.new()
+    for entry in removed { if !entry.is_flag() { for key in entry.keys() { let _ = gone.insert(key.clone()) } } }
+    [entry.clone() for entry in removed if !is_below(entry, gone)]
+}
+
+priv fn first_notes(version: str, new: Vec<Entry>) -> str {
+    let flags = [entry.lead() for entry in new if entry.is_flag()].len()
+    "First release. It completes the ${new.len() - flags} commands and $flags flags of Claude Code $version.\n"
+}
+
+priv fn notes(version: str, new: Vec<Entry>, old: Vec<Entry>) -> str {
+    let before = aligned(old, new)
+    let blocks: Vec<str> = ["Completions for Claude Code $version."]
+    for (title, lines) in [
+        ("Added", [listed(entry) for entry in unmatched(new, before)])
+        ("Removed", [listed(entry) for entry in outermost(unmatched(before, new))])
+        ("Changed", changes(before, new))
+    ] {
+        if !lines.is_empty() { blocks.push("## $title\n\n${std.text.join(lines, "\n")}") }
+    }
+    if blocks.len() == 1 { blocks.push("No command or flag was added, removed or reworded.") }
+    "${std.text.join(blocks, "\n\n")}\n"
+}

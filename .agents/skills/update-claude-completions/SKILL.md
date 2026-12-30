@@ -1,6 +1,6 @@
 ---
 name: update-claude-completions
-description: Use when the Update workflow of this repo fails, `generate.py update` ends with an error, or the fish completions miss a command or flag that `claude --help` shows, and after a change of `update.yml` or of a check in `generate.py`. Repairs the generator after a change in the Claude Code help format. Normal updates need no one.
+description: Use when the Update workflow of this repo fails, `generate update` ends with an error, or the fish completions miss a command or flag that `claude --help` shows, and after a change of `update.yml` or of a check in `generator/`. Repairs the generator after a change in the Claude Code help format. Normal updates need no one.
 ---
 
 # Repair the generator after a help format change
@@ -16,22 +16,22 @@ Run `claude` only with `--version`, or with `--help` as the last argument. Other
    tmp=$(mktemp -d)
    npm install --prefix "$tmp" @anthropic-ai/claude-code@<version>
    cp completions/claude.fish "$tmp/claude.fish"
-   PATH="$tmp/node_modules/.bin:$PATH" ./generate.py update "$tmp/claude.fish"
+   PATH="$tmp/node_modules/.bin:$PATH" blood run -- update "$tmp/claude.fish"
    ```
    If it works now, start the workflow again with `gh workflow run update.yml` and stop here.
    If commands and flags are gone and the help pages show that Claude Code removed them, run `gh workflow run update.yml -f allow_removal=true` and stop here.
 3. Capture the page that failed as a fixture, with `_` between the words of the command and `root.txt` for `claude --help`.
-   `PATH="$tmp/node_modules/.bin:$PATH" claude mcp add --help > tests/fixtures/mcp_add.txt`
-4. Add a test to `tests/test_generate.py` that fails with this fixture. If a check is wrong because a page is valid but new in shape, test that page too.
-5. Fix `generate.py`. Keep the checks in `help_text` and `check_page` strict: without them, a broken page removes completions silently.
-6. Run `uv run pytest`, then step 2 again. Compare the result with `diff completions/claude.fish "$tmp/claude.fish"`. Only changes that Claude Code made may show.
+   `PATH="$tmp/node_modules/.bin:$PATH" claude mcp add --help > generator/fixtures/mcp_add.txt`
+4. Add the page to `fixtures` in `generator/stage_tests.blood`, and a test to `generator/help_tests.blood` or `generator/update_tests.blood` that fails with it. If a check is wrong because a page is valid but new in shape, test that page too.
+5. Fix `generator/help.blood`. Keep `check_headings` and `check_complete` strict: without them, a broken page removes completions silently.
+6. Run `blood check`, `blood lint` and `blood test`, then step 2 again. Compare the result with `diff completions/claude.fish "$tmp/claude.fish"`. Only changes that Claude Code made may show.
 7. Check it in fish.
    `fish --no-config -c 'source $argv[1]; complete -C "claude --permission-mode "' "$tmp/claude.fish"`
 8. Open a PR with the fix, the fixture and the test. Leave `completions/claude.fish` out. After the merge, run `gh workflow run update.yml`, which opens the update PR.
 
 ## Prove a change of the update job
 
-The workflow tests use a fake `gh`. After a change of `update.yml` or of a check in `generate.py`, also prove it on GitHub. The job always checks out `main`, so merge a change of `generate.py` first.
+The workflow tests use a fake `gh`. After a change of `update.yml` or of a check in `generator/`, also prove it on GitHub. The job always checks out `main`, so merge a change of the generator first.
 
 1. Make a throwaway branch from `main`. In its `update.yml`, add a step before "Generate the completions" that puts a `claude` wrapper first on `PATH`. The wrapper prints nothing for `mcp --help` and passes every other call on.
 2. Run `gh workflow run update.yml --ref <branch>`. It must fail at "Generate the completions", with `main` and the list of PRs unchanged.

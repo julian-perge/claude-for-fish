@@ -1,0 +1,141 @@
+namespace generate
+
+const COMMAND_NAME: Option<regex.Matcher> = compiled(r"^[a-z][a-z0-9_-]*$")
+const COMMAND_ROW: Option<regex.Matcher> = compiled(r"^[a-z][\w-]*(?:\|[\w-]+)*(?: (?:<[^>]+>|\[[^\]]+\]))*$")
+const FLAG_ROW: Option<regex.Matcher> = compiled(r"^--?[A-Za-z]")
+const FLAG_NAME: Option<regex.Matcher> = compiled(r"^(?:-[A-Za-z0-9]|--[A-Za-z0-9][A-Za-z0-9-]*)$")
+const FLAG_IN_USAGE: Option<regex.Matcher> = compiled(r"(?:^|[^\w-])(--?[A-Za-z][\w-]*(?: <[^>]+>[^\s\]]*)?)")
+const FLAG_VALUE: Option<regex.Matcher> = compiled(r"\s([<\[].*[>\]])$")
+const CHOICES: Option<regex.Matcher> = compiled(r"\(choices:\s*(.*?)\)")
+const QUOTED: Option<regex.Matcher> = compiled(r#""([^"]*)""#)
+const VALUES_IN_PROSE: Option<regex.Matcher> = compiled(r"(?:\(|: )([a-z][a-z0-9-]*(?: \(default\))?(?:(?:, or |, | \| )[a-z][a-z0-9-]*(?: \(default\))?)+)(?:[.;)]| \(|$)")
+
+struct Value { name: str, is_optional: bool, takes_many: bool }
+
+struct Flag { names: Vec<str>, value: Option<Value>, description: str }
+
+fn Flag.is_only(flag: Flag, name: str) -> bool {
+    flag.names.contains(name) && !flag.names.any({ other => other.starts_with("--") && other != name })
+}
+
+fn Flag.choices(flag: Flag) -> Vec<str> {
+    if first_group(CHOICES, flag.description) is .Some(choices) { return first_groups(QUOTED, choices.split(", default")[0]) }
+    let .Some(values) = first_group(VALUES_IN_PROSE, flag.description) else { return [] }
+    values.replace(" (default)", "").replace(", or ", ", ").replace(" | ", ", ").split(", ")
+}
+
+struct Row { left: str, right: str }
+
+struct Child { names: Vec<str>, description: str }
+
+struct Page { flags: Vec<Flag>, children: Vec<Child> }
+
+priv fn sections(text: str) -> Map<str, Vec<str>> {
+    let found: Map<str, Vec<str>> = Map.new()
+    let current = "Usage"
+    for line in text.lines() {
+        let heading = std.text.trim_end(line)
+        if heading.len() > 1 && heading.ends_with(":") && !std.text.is_ascii_space(line.byte(0)) {
+            current = heading[..heading.len() - 1].clone()
+            let _ = found.ensure(current.clone(), [])
+        } else {
+            found.push_entry(current.clone(), line.clone())
+        }
+    }
+    found
+}
+
+priv fn rows(lines: Vec<str>) -> Vec<Row> {
+    let found: Vec<Row> = []
+    for line in lines {
+        let text = line.trim()
+        if text.is_empty() { continue }
+        if line.len() - std.text.trim_start(line).len() == 2 {
+            let end = text.find("  ") ?? text.len()
+            found.push(Row { left: text[..end].clone(), right: text[end..].trim() })
+        } else if !found.is_empty() {
+            let last = found.len() - 1
+            found[last].right = "${found[last].right} $text".trim()
+        }
+    }
+    found
+}
+
+priv fn parsed_flag(row: Row) -> Flag fails { Problem } {
+    let spelled = row.left.clone()
+    let value: Option<Value> = .None
+    if first_group(FLAG_VALUE, row.left) is .Some(group) {
+        spelled = row.left[..row.left.len() - group.len()].trim()
+        let name = std.text.trim_bytes(group, { byte => byte == '<' || byte == '>' || byte == '[' || byte == ']' })
+        value = .Some(Value {
+            name: name[..std.text.rskip_bytes(name, name.len(), { byte => byte == '.' })].clone()
+            is_optional: group.starts_with("[")
+            takes_many: group.contains("...")
+        })
+    }
+    let names = [name.trim() for name in spelled.split(",")]
+    if !names.all({ name => matches(FLAG_NAME, name) }) { fail problem("cannot read the option `${row.left}`") }
+    let sorted = [name.clone() for name in names if !name.starts_with("--")]
+    for name in names { if name.starts_with("--") { sorted.push(name.clone()) } }
+    Flag { names: sorted, value, description: row.right.clone() }
+}
+
+priv fn flag_rows_without_heading(lines: Vec<str>) -> Vec<Row> {
+    let found = [row.clone() for row in rows(lines.slice(1, lines.len())) if matches(FLAG_ROW, row.left)]
+    let described: Vec<str> = []
+    for row in found { for word in std.text.split_whitespace(row.left) { described.push(word.replace(",", "")) } }
+    for flag in first_groups(FLAG_IN_USAGE, lines[0]) {
+        if !described.contains(flag.split(" ")[0]) { found.push(Row { left: flag.clone(), right: "" }) }
+    }
+    found
+}
+
+priv fn parsed_flags(sections: Map<str, Vec<str>>) -> Vec<Flag> fails { Problem } {
+    let .Some(usage) = sections.get_cloned("Usage") else { fail problem("no usage line found") }
+    let listed = if sections.get_view("Options") is .Some(lines) { rows(lines) } else { flag_rows_without_heading(usage) }
+    let flags: Vec<Flag> = []
+    for row in listed { if row.left.starts_with("-") { flags.push(parsed_flag(row)?) } }
+    flags
+}
+
+priv fn parsed_children(sections: Map<str, Vec<str>>) -> Vec<Child> fails { Problem } {
+    let children: Vec<Child> = []
+    for row in rows(sections.get_cloned("Commands") ?? []) {
+        let names = row.left.split(" ")[0].split("|")
+        if !names.all({ name => matches(COMMAND_NAME, name) }) { fail problem("cannot read the command `${row.left}`") }
+        if names[0] != "help" { children.push(Child { names, description: row.right.clone() }) }
+    }
+    children
+}
+
+priv fn check_headings(sections: Map<str, Vec<str>>) fails { Problem } {
+    for heading in sections.keys_view() {
+        if has_word("Usage Arguments Options Commands", heading) { continue }
+        for row in rows(sections.get_cloned(heading) ?? []) {
+            if matches(FLAG_ROW, row.left) || !row.right.is_empty() && matches(COMMAND_ROW, row.left) {
+                fail problem("cannot read `${row.left}` under the unknown heading `$heading:`")
+            }
+        }
+    }
+}
+
+priv fn check_complete(page: Page, sections: Map<str, Vec<str>>, usage: str, is_root: bool) fails { Problem } {
+    let has_heading = sections.contains("Arguments") || sections.contains("Options") || sections.contains("Commands")
+    if page.flags.is_empty() && (is_root || usage.contains("[options]") || has_heading) { fail problem("no options found") }
+    if page.children.is_empty() && (is_root || usage.contains("[command]") || sections.contains("Commands")) { fail problem("no commands found") }
+}
+
+priv fn parsed_page(name: str, text: str) -> Page fails { Problem } {
+    let opening = "Usage: $name"
+    let after = if text.len() > opening.len() { text.byte(opening.len()) } else { ' ' }
+    if !text.starts_with(opening) || !(after == '|' || std.text.is_ascii_space(after)) {
+        fail problem("`$name --help` did not start with `$opening`")
+    }
+    let sections = sections(text)
+    try {
+        check_headings(sections)?
+        let page = Page { flags: parsed_flags(sections)?, children: parsed_children(sections)? }
+        check_complete(page, sections, text.lines()[0], name == "claude")?
+        page
+    } catch { Problem { why } => fail problem("`$name --help`: $why") }
+}

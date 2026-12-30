@@ -1,0 +1,86 @@
+namespace generate
+
+struct Entry { path: Vec<str>, names: Vec<str>, description: str, values: Vec<str> }
+
+fn Entry.is_flag(entry: Entry) -> bool { entry.names[0].starts_with("-") }
+
+fn Entry.lead(entry: Entry) -> str { entry.names.find({ name => name.starts_with("--") }) ?? entry.names[0].clone() }
+
+fn Entry.line(entry: Entry) -> str { command_line(with(entry.path, entry.lead())) }
+
+fn Entry.keys(entry: Entry) -> Vec<str> { [command_line(with(entry.path, name)) for name in entry.names] }
+
+priv fn fish_words(line: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let word = ""
+    let is_quoted = false
+    let is_escaped = false
+    for letter in line.chars() {
+        if is_escaped {
+            word.push_scalar(letter)
+            is_escaped = false
+        } else if is_quoted && letter == '\\' {
+            is_escaped = true
+        } else if letter == '\'' {
+            is_quoted = !is_quoted
+        } else if letter == ' ' && !is_quoted {
+            words.push(std.mem.replace(mut word, ""))
+        } else {
+            word.push_scalar(letter)
+        }
+    }
+    words.push(word)
+    words
+}
+
+priv fn entry(line: str) -> Entry {
+    let words = fish_words(line)
+    let entry = Entry { path: [], names: [], description: "", values: [] }
+    let flags: Vec<str> = []
+    for i in 0..words.len() - 1 {
+        let next = words[i + 1]
+        match words[i] {
+            "-s" => flags.push("-$next"),
+            "-l" => flags.push("--$next"),
+            "-n" => entry.path = [word.clone() for word in next.split(" ") if word != AT && word != "--no-argument"],
+            "-a" => entry.names = next.split(" "),
+            "-d" => entry.description = next.clone(),
+            _ => {}
+        }
+    }
+    if flags.is_empty() { return entry }
+    let names = std.mem.replace(mut entry.names, flags)
+    if !names.is_empty() && !names[0].starts_with("(") { entry.values = names }
+    entry
+}
+
+priv fn entries(text: str) -> Vec<Entry> { [entry(line) for line in text.lines() if line.starts_with("complete -c claude ")] }
+
+priv fn aligned(old: Vec<Entry>, new: Vec<Entry>) -> Vec<Entry> {
+    let main_names: Map<str, str> = Map.new()
+    for entry in new { if !entry.is_flag() { for key in entry.keys() { main_names.insert(key.clone(), entry.names[0].clone()) } } }
+    let paths: Map<str, Vec<str>> = Map.new()
+    let found: Vec<Entry> = []
+    for entry in old {
+        let own = command_line(with(entry.path, entry.names[0]))
+        let moved = Entry { path: paths.get_cloned(command_line(entry.path)) ?? entry.path.clone(), ..entry.clone() }
+        if !entry.is_flag() {
+            let main_name = entry.names[0].clone()
+            for key in moved.keys() {
+                if main_names.get_view(key) is .Some(known) {
+                    main_name = known.to_owned()
+                    break
+                }
+            }
+            paths.insert(own, with(moved.path, main_name))
+        }
+        found.push(moved)
+    }
+    found
+}
+
+priv fn unmatched(candidates: Vec<Entry>, others: Vec<Entry>) -> Vec<Entry> {
+    let known: Set<str> = Set.new()
+    for other in others { for key in other.keys() { let _ = known.insert(key.clone()) } }
+    [entry.clone() for entry in candidates if !entry.keys().any({ key => known.contains(key) })]
+}
