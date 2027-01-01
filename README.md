@@ -77,7 +77,7 @@ If a key leaked, delete it in the app settings first. The client ID does not cha
 
 ## Development
 
-The generator is a [Blood] program in `generator/`. You need [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28), fish, git and [jq]. The tests use a fake `claude` and a fake `gh`, so they need neither Claude Code nor GitHub.
+The generator is a [Blood] program in `generator/`. You need [Blood 0.0.29](https://github.com/anomalyco/blood/releases/tag/v0.0.29), fish, git and [jq]. The tests use a fake `claude` and a fake `gh`, so they need neither Claude Code nor GitHub.
 
 ```fish
 git clone https://github.com/julian-perge/claude-for-fish
